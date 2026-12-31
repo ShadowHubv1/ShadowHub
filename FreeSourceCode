@@ -1,0 +1,2099 @@
+-- Shadow Hub PvP | Blox Fruits (Full + Mini AimPlr/AimNPC + Blacklist)
+-- Credits: Ja_sombra
+
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local RS = game:GetService("ReplicatedStorage")
+local CollectionService = game:GetService("CollectionService")
+local Lighting = game:GetService("Lighting")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+
+local Player = Players.LocalPlayer
+local PlayerGui = Player:WaitForChild("PlayerGui")
+local camera = workspace.CurrentCamera
+local mouse = Player:GetMouse()
+
+local function getEnv()
+	return (typeof(getgenv) == "function") and getgenv() or getfenv(0)
+end
+
+-- Avoid duplicates if the script is re-executed
+do
+	local env = getEnv()
+	if typeof(env.ShadowHub_Cleanup) == "function" then
+		pcall(env.ShadowHub_Cleanup)
+	end
+end
+
+local activeConns = {}
+local function trackConn(conn)
+	table.insert(activeConns, conn)
+	return conn
+end
+
+local function getHRP()
+	local char = Player.Character
+	return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+-- Quick sea detection
+local World1 = game.PlaceId == 2753915549 or game.PlaceId == 85211729168715
+local World2 = game.PlaceId == 4442272183 or game.PlaceId == 79091703265657
+local World3 = game.PlaceId == 7449423635 or game.PlaceId == 100117331123089
+
+-- Shared blacklist
+local BlacklistModule = {}
+do
+	local enabled = true
+	local entries = {} -- [lowerName] = displayName
+	local listeners = {}
+
+	local function normalize(name)
+		return string.lower((tostring(name or ""):gsub("^%s+", ""):gsub("%s+$", "")))
+	end
+
+	local function notify()
+		for _, fn in ipairs(listeners) do
+			pcall(fn, enabled, entries)
+		end
+	end
+
+	function BlacklistModule:OnChanged(fn)
+		table.insert(listeners, fn)
+	end
+
+	function BlacklistModule:SetEnabled(v)
+		enabled = v == true
+		notify()
+	end
+
+	function BlacklistModule:IsEnabled()
+		return enabled
+	end
+
+	function BlacklistModule:Add(name)
+		local key = normalize(name)
+		if key == "" or key == string.lower(Player.Name) then return false end
+		entries[key] = tostring(name):gsub("^%s+", ""):gsub("%s+$", "")
+		notify()
+		return true
+	end
+
+	function BlacklistModule:Remove(name)
+		local key = normalize(name)
+		if entries[key] then
+			entries[key] = nil
+			notify()
+			return true
+		end
+		return false
+	end
+
+	function BlacklistModule:Toggle(name)
+		local key = normalize(name)
+		if entries[key] then
+			self:Remove(name)
+			return false
+		end
+		self:Add(name)
+		return true
+	end
+
+	function BlacklistModule:Clear()
+		table.clear(entries)
+		notify()
+	end
+
+	function BlacklistModule:IsBlacklisted(plrOrName)
+		if not enabled then return false end
+		local name = typeof(plrOrName) == "Instance" and plrOrName.Name or tostring(plrOrName or "")
+		return entries[normalize(name)] ~= nil
+	end
+
+	function BlacklistModule:GetList()
+		local list = {}
+		for key, disp in pairs(entries) do
+			table.insert(list, { key = key, name = disp })
+		end
+		table.sort(list, function(a, b) return string.lower(a.name) < string.lower(b.name) end)
+		return list
+	end
+end
+
+local function isAlly(targetPlr)
+	local alliesList = PlayerGui:FindFirstChild("Main")
+		and PlayerGui.Main:FindFirstChild("Allies")
+		and PlayerGui.Main.Allies:FindFirstChild("Container")
+		and PlayerGui.Main.Allies.Container:FindFirstChild("Allies")
+		and PlayerGui.Main.Allies.Container.Allies:FindFirstChild("ScrollingFrame")
+
+	if alliesList then
+		for _, item in ipairs(alliesList:GetDescendants()) do
+			if item:IsA("ImageButton") and item.Name == targetPlr.Name then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function isEnemy(targetPlr)
+	if not targetPlr or targetPlr == Player then return false end
+	if BlacklistModule:IsBlacklisted(targetPlr) then return false end
+	local myTeam, tTeam = Player.Team, targetPlr.Team
+	if myTeam and tTeam then
+		if myTeam.Name == "Pirates" and tTeam.Name == "Marines" then return true end
+		if myTeam.Name == "Marines" and tTeam.Name == "Pirates" then return true end
+		if myTeam.Name == "Pirates" and tTeam.Name == "Pirates" then return not isAlly(targetPlr) end
+		if myTeam.Name == "Marines" and tTeam.Name == "Marines" then return false end
+	end
+	return true
+end
+
+local function getNearestEnemy(maxDist)
+	local myHRP = getHRP()
+	if not myHRP then return nil end
+
+	local best, bestDist = nil, maxDist or math.huge
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= Player and isEnemy(plr) and plr.Character then
+			local hum = plr.Character:FindFirstChildOfClass("Humanoid")
+			local hrp = plr.Character:FindFirstChild("HumanoidRootPart")
+			if hum and hum.Health > 0 and hrp then
+				local d = (hrp.Position - myHRP.Position).Magnitude
+				if d < bestDist then
+					bestDist = d
+					best = plr
+				end
+			end
+		end
+	end
+	return best
+end
+
+-- Floating button controls (drag, lock, and close)
+local function attachFloatingControls(cfg)
+	local holder = cfg.holder
+	local dragHandle = cfg.dragHandle or holder
+	local lockBtn = cfg.lockBtn
+	local closeBtn = cfg.closeBtn
+	local locked = cfg.defaultLocked == true
+
+	local function paintLock()
+		if not lockBtn then return end
+		lockBtn.Text = locked and "🔒" or "🔓"
+		lockBtn.BackgroundColor3 = locked and Color3.fromRGB(0, 115, 180) or Color3.fromRGB(10, 26, 46)
+	end
+
+	if lockBtn then
+		trackConn(lockBtn.MouseButton1Click:Connect(function()
+			locked = not locked
+			paintLock()
+		end))
+	end
+
+	if closeBtn then
+		trackConn(closeBtn.MouseButton1Click:Connect(function()
+			if cfg.onClose then cfg.onClose() end
+		end))
+	end
+
+	local dragging, moved, dragStart, startPos = false, false, nil, nil
+	trackConn(dragHandle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true; moved = false; dragStart = input.Position; startPos = holder.Position
+		end
+	end))
+
+	trackConn(UIS.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			if locked then return end
+			local delta = input.Position - dragStart
+			if delta.Magnitude > 6 then moved = true end
+			local vp = (camera and camera.ViewportSize) or Vector2.new(1280, 720)
+			holder.Position = UDim2.new(
+				0, math.clamp(startPos.X.Offset + delta.X, 0, math.max(0, vp.X - holder.AbsoluteSize.X)),
+				0, math.clamp(startPos.Y.Offset + delta.Y, 0, math.max(0, vp.Y - holder.AbsoluteSize.Y))
+			)
+		end
+	end))
+
+	trackConn(UIS.InputEnded:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+			dragging = false
+			if not moved and cfg.onTap then cfg.onTap() end
+		end
+	end))
+
+	paintLock()
+end
+
+-- Soru Aim
+local SoruAimModule = {}
+local soruAimOn = false
+local cachedTarget = nil
+local soruRange = 600
+
+local function getTargetPos(plr)
+	local char = plr and plr.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local head = char and char:FindFirstChild("Head")
+	return (hrp and hrp.Position) or (head and head.Position)
+end
+
+task.spawn(function()
+	while true do
+		if soruAimOn then
+			local hum = cachedTarget and cachedTarget.Character and cachedTarget.Character:FindFirstChildOfClass("Humanoid")
+			if not cachedTarget or not cachedTarget.Parent or not hum or hum.Health <= 0 or not isEnemy(cachedTarget) then
+				cachedTarget = getNearestEnemy(soruRange)
+			end
+		else
+			cachedTarget = nil
+		end
+		task.wait(0.12)
+	end
+end)
+
+pcall(function()
+	local env = getEnv()
+	if not env.ShadowHub_SoruIndexHooked and typeof(getrawmetatable) == "function" then
+		local ok, mt = pcall(getrawmetatable, game)
+		if ok and mt and mt.__index then
+			local wasRO = isreadonly and isreadonly(mt) or false
+			if setreadonly then pcall(setreadonly, mt, false) end
+
+			local oldIndex = mt.__index
+			local wrap = (typeof(newcclosure) == "function") and newcclosure or function(f) return f end
+
+			local hooked = pcall(function()
+				mt.__index = wrap(function(self, key)
+					if soruAimOn and self == mouse and (key == "Hit" or key == "Target" or key == "UnitRay") then
+						local t = cachedTarget or getNearestEnemy(soruRange)
+						local pos = getTargetPos(t)
+						local hrp = t and t.Character and t.Character:FindFirstChild("HumanoidRootPart")
+						if pos and hrp then
+							if key == "Hit" then return CFrame.new(pos) end
+							if key == "Target" then return hrp end
+							if key == "UnitRay" and camera then
+								local dir = (pos - camera.CFrame.Position).Unit
+								return Ray.new(camera.CFrame.Position, dir)
+							end
+						end
+					end
+					return oldIndex(self, key)
+				end)
+			end)
+
+			if setreadonly and wasRO then pcall(setreadonly, mt, true) end
+			if hooked then env.ShadowHub_SoruIndexHooked = true end
+		end
+	end
+end)
+
+trackConn(RunService.RenderStepped:Connect(function()
+	if not soruAimOn then return end
+	local t = cachedTarget or getNearestEnemy(soruRange)
+	if not t then return end
+	cachedTarget = t
+
+	local char = Player.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local pos = getTargetPos(t)
+	if hrp and pos then
+		local flat = Vector3.new(pos.X, hrp.Position.Y, pos.Z)
+		if (flat - hrp.Position).Magnitude > 0.25 then
+			hrp.CFrame = CFrame.lookAt(hrp.Position, flat)
+		end
+		pcall(function()
+			char:SetAttribute("FlashstepCooldown", 1)
+			char:SetAttribute("SoruCooldown", 0)
+		end)
+	end
+end))
+
+function SoruAimModule:SetEnabled(v)
+	soruAimOn = v == true
+	cachedTarget = soruAimOn and getNearestEnemy(soruRange) or nil
+end
+function SoruAimModule:SetTarget(plr) cachedTarget = plr end
+function SoruAimModule:GetTarget() return cachedTarget end
+
+-- Camera Lock
+local CameraLockModule = {}
+local camLockOn = false
+local camLockTarget = nil
+local camLockRange = 500
+
+local function isValidCamTarget(plr)
+	if not plr or plr == Player or not isEnemy(plr) then return false end
+	local char = plr.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local myHRP = getHRP()
+	if not hum or hum.Health <= 0 or not hrp or not myHRP then return false end
+	return (hrp.Position - myHRP.Position).Magnitude <= camLockRange
+end
+
+pcall(function()
+	trackConn(RunService:BindToRenderStep("ShadowHub_CamLock", Enum.RenderPriority.Camera.Value + 1, function()
+		camera = workspace.CurrentCamera
+		if not camLockOn or not camera then
+			camLockTarget = nil
+			return
+		end
+		if not isValidCamTarget(camLockTarget) then
+			camLockTarget = getNearestEnemy(camLockRange)
+		end
+		local char = camLockTarget and camLockTarget.Character
+		local aimPart = char and (char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart"))
+		if aimPart then
+			camera.CFrame = CFrame.lookAt(camera.CFrame.Position, aimPart.Position)
+		end
+	end))
+end)
+
+function CameraLockModule:SetEnabled(v)
+	camLockOn = v == true
+	if not camLockOn then camLockTarget = nil end
+end
+function CameraLockModule:SetRange(r)
+	camLockRange = math.clamp(tonumber(r) or 500, 100, 1500)
+end
+
+-- Silent Aim
+local SilentAimModule = {}
+local commE = RS:FindFirstChild("Remotes") and RS.Remotes:FindFirstChild("CommE")
+local MouseModule = RS:FindFirstChild("Mouse")
+
+local aimPlrOn, aimNpcOn, predOn, hlOn, autoKenOn, zM1On = false, false, false, false, false, false
+local autoKenRunning, renderConn = false, nil
+local currentTool, plrPos, npcPos, currentHL, currentType, selectedPlr = nil, nil, nil, nil, nil, nil
+local miniPlrGui, miniNpcGui = nil, nil
+local miniPlrState, miniNpcState = { value = false }, { value = false }
+local miniPlrCloseCb, miniNpcCloseCb = nil, nil
+local aimSyncCb = nil
+local charConns = {}
+local Skills, Booms = { "X" }, { "TAP" }
+local predAmt, maxRange = 0.1, 1000
+
+local function notifyAimSync()
+	if aimSyncCb then pcall(aimSyncCb, aimPlrOn, aimNpcOn) end
+end
+
+local function clearCharConns()
+	for _, c in ipairs(charConns) do pcall(function() c:Disconnect() end) end
+	table.clear(charConns)
+end
+
+local function predPos(hrp)
+	if not hrp then return nil end
+	local hum = hrp.Parent and hrp.Parent:FindFirstChildOfClass("Humanoid")
+	if not hum or not predOn or hum.WalkSpeed < 5 then return hrp.Position end
+	return hrp.Position + (hrp.AssemblyLinearVelocity * predAmt)
+end
+
+local function clearHL()
+	if currentHL then currentHL:Destroy(); currentHL = nil; currentType = nil end
+end
+
+local function applyHL(model, kind)
+	if not hlOn or not model then return end
+	if currentHL and currentHL.Adornee == model then return end
+	clearHL()
+	local hl = Instance.new("Highlight")
+	hl.FillColor = Color3.fromRGB(0, 170, 255); hl.OutlineColor = Color3.fromRGB(0, 255, 255)
+	hl.FillTransparency = 0.5; hl.Adornee = model; hl.Parent = model
+	currentHL = hl; currentType = kind
+end
+
+local function isSkillReady(toolName)
+	if not toolName then return false end
+	local frame = PlayerGui:FindFirstChild("Main") and PlayerGui.Main:FindFirstChild("Skills") and PlayerGui.Main.Skills:FindFirstChild(toolName)
+	if not frame then return false end
+	for _, k in ipairs({ "Z", "X", "C", "V" }) do
+		local cd = frame:FindFirstChild(k) and frame[k]:FindFirstChild("Cooldown")
+		if cd and cd:IsA("Frame") and cd.Size.X.Scale == 1.0 then return true end
+	end
+	return false
+end
+
+local function createMiniToggle(name, labelText, pos, stateRef, getActive, setter, onCloseCb)
+	local guiName = name .. "MiniGuiShadow"
+	local old = PlayerGui:FindFirstChild(guiName)
+	if old then old:Destroy() end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = guiName; gui.ResetOnSpawn = false; gui.IgnoreGuiInset = true
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling; gui.Parent = PlayerGui
+
+	local holder = Instance.new("Frame")
+	holder.Size = UDim2.new(0, 152, 0, 40); holder.Position = pos
+	holder.BackgroundTransparency = 1; holder.ZIndex = 55; holder.Parent = gui
+
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(0, 88, 1, 0); btn.Font = Enum.Font.GothamBold; btn.TextSize = 12
+	btn.TextColor3 = Color3.fromRGB(255, 255, 255); btn.ZIndex = 56; btn.Parent = holder
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+
+	local lockBtn = Instance.new("TextButton")
+	lockBtn.Size = UDim2.new(0, 28, 1, 0); lockBtn.Position = UDim2.new(0, 92, 0, 0)
+	lockBtn.Font = Enum.Font.GothamBold; lockBtn.TextSize = 13; lockBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	lockBtn.ZIndex = 56; lockBtn.Parent = holder
+	Instance.new("UICorner", lockBtn).CornerRadius = UDim.new(0, 8)
+
+	local closeBtn = Instance.new("TextButton")
+	closeBtn.Size = UDim2.new(0, 28, 1, 0); closeBtn.Position = UDim2.new(0, 124, 0, 0)
+	closeBtn.BackgroundColor3 = Color3.fromRGB(140, 30, 45); closeBtn.Text = "✕"
+	closeBtn.Font = Enum.Font.GothamBold; closeBtn.TextSize = 13; closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	closeBtn.ZIndex = 56; closeBtn.Parent = holder
+	Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 8)
+
+	local function paint()
+		local active = getActive() == true
+		btn.Text = labelText .. (active and " ON" or " OFF")
+		btn.BackgroundColor3 = active and Color3.fromRGB(0, 120, 185) or Color3.fromRGB(0, 20, 40)
+	end
+
+	attachFloatingControls({
+		holder = holder, dragHandle = btn, lockBtn = lockBtn, closeBtn = closeBtn,
+		onTap = function()
+			local nextVal = not (getActive() == true)
+			setter(nextVal)
+			paint()
+		end,
+		onClose = function()
+			stateRef.value = false
+			setter(false)
+			if gui then gui:Destroy() end
+			if name == "AimPlr" then miniPlrGui = nil elseif name == "AimNPC" then miniNpcGui = nil end
+			if onCloseCb then pcall(onCloseCb) end
+		end,
+	})
+
+	paint()
+	return gui, paint
+end
+
+local paintMiniPlr, paintMiniNpc = nil, nil
+
+local function startAimLoop()
+	if renderConn then return end
+	renderConn = trackConn(RunService.RenderStepped:Connect(function()
+		local hrp = getHRP()
+		if not hrp or (not aimPlrOn and not aimNpcOn) then return end
+
+		local lookPos = nil
+		if aimPlrOn then
+			if selectedPlr and (not selectedPlr.Parent or BlacklistModule:IsBlacklisted(selectedPlr)) then
+				selectedPlr = nil
+			end
+			local tp = selectedPlr or getNearestEnemy(maxRange)
+			local tHRP = tp and tp.Character and tp.Character:FindFirstChild("HumanoidRootPart")
+			if tHRP then
+				plrPos = predPos(tHRP); lookPos = plrPos
+				applyHL(tp.Character, "plr")
+			else plrPos = nil; if currentType == "plr" then clearHL() end end
+		elseif currentType == "plr" then plrPos = nil; clearHL() end
+
+		if aimNpcOn then
+			local enemies = workspace:FindFirstChild("Enemies")
+			local best, bestD = nil, maxRange
+			if enemies then
+				for _, mob in ipairs(enemies:GetChildren()) do
+					local hum = mob:FindFirstChildOfClass("Humanoid")
+					local mHRP = mob:FindFirstChild("HumanoidRootPart")
+					if hum and hum.Health > 0 and mHRP then
+						local d = (mHRP.Position - hrp.Position).Magnitude
+						if d < bestD then bestD = d; best = mob end
+					end
+				end
+			end
+			if best then
+				npcPos = predPos(best:FindFirstChild("HumanoidRootPart")); lookPos = npcPos
+				if not lookPos then applyHL(best, "npc") end
+			else npcPos = nil end
+		elseif currentType == "npc" then npcPos = nil; clearHL() end
+
+		if currentTool and lookPos and isSkillReady(currentTool.Name) and currentTool.Name ~= "Dough-Dough" then
+			local flat = Vector3.new(lookPos.X, hrp.Position.Y, lookPos.Z)
+			if (flat - hrp.Position).Magnitude > 0.05 then hrp.CFrame = CFrame.new(hrp.Position, flat) end
+		end
+	end))
+end
+
+local function stopAimLoop()
+	if renderConn and not aimPlrOn and not aimNpcOn then renderConn:Disconnect(); renderConn = nil end
+end
+
+local MouseDataRef = nil
+if MouseModule and typeof(MouseModule) == "Instance" then
+	local ok, res = pcall(require, MouseModule)
+	if ok and type(res) == "table" then MouseDataRef = res end
+end
+
+trackConn(RunService.Heartbeat:Connect(function()
+	if not zM1On or (not aimPlrOn and not aimNpcOn) then return end
+	if currentTool and (currentTool.Name == "Lightning-Lightning" or currentTool.Name == "Portal-Portal") then return end
+	local pos = plrPos or npcPos
+	if pos and MouseDataRef then
+		pcall(function() MouseDataRef.Hit = CFrame.new(pos); MouseDataRef.Target = nil end)
+	end
+end))
+
+local function startAutoKen()
+	if autoKenRunning then return end
+	autoKenRunning = true
+	task.spawn(function()
+		while autoKenOn do
+			task.wait(0.1)
+			if Player.Character and CollectionService:HasTag(Player.Character, "Ken") then
+				local renv = (typeof(getrenv) == "function") and getrenv() or nil
+				local om = renv and renv._G and renv._G.OM
+				if om and not om.active then
+					pcall(function() om.radius = 0; om:setActive(true); if commE then commE:FireServer("Ken", true) end end)
+				end
+			end
+		end
+		autoKenRunning = false
+	end)
+end
+
+local function hookChar(char)
+	clearCharConns()
+	for _, c in ipairs(char:GetChildren()) do if c:IsA("Tool") then currentTool = c end end
+	table.insert(charConns, char.ChildAdded:Connect(function(c) if c:IsA("Tool") then currentTool = c end end))
+end
+trackConn(Player.CharacterAdded:Connect(hookChar))
+if Player.Character then hookChar(Player.Character) end
+
+function SilentAimModule:SetSyncCallback(fn) aimSyncCb = fn end
+function SilentAimModule:SetPlayersEnabled(v)
+	aimPlrOn = v == true
+	if aimPlrOn or aimNpcOn then startAimLoop() else clearHL(); stopAimLoop() end
+	if paintMiniPlr then pcall(paintMiniPlr) end
+	notifyAimSync()
+end
+function SilentAimModule:SetNPCsEnabled(v)
+	aimNpcOn = v == true
+	if aimPlrOn or aimNpcOn then startAimLoop() else clearHL(); stopAimLoop() end
+	if paintMiniNpc then pcall(paintMiniNpc) end
+	notifyAimSync()
+end
+function SilentAimModule:SetPrediction(v) predOn = v == true end
+function SilentAimModule:SetHighlight(v) hlOn = v == true; if not hlOn then clearHL() end end
+function SilentAimModule:SetSelectedPlayer(p) selectedPlr = p end
+function SilentAimModule:SetAutoKen(v) autoKenOn = v == true; if autoKenOn then startAutoKen() end end
+function SilentAimModule:SetZSkillorM1(v) zM1On = v == true end
+function SilentAimModule:SetMiniPlayerToggle(v, onCloseCb)
+	if onCloseCb then miniPlrCloseCb = onCloseCb end
+	miniPlrState.value = v == true
+	if miniPlrState.value then
+		miniPlrGui, paintMiniPlr = createMiniToggle(
+			"AimPlr", "AimPlr", UDim2.new(0.05, 0, 0.5, 0),
+			miniPlrState,
+			function() return aimPlrOn end,
+			function(s) self:SetPlayersEnabled(s) end,
+			miniPlrCloseCb
+		)
+	else
+		paintMiniPlr = nil
+		if miniPlrGui then miniPlrGui:Destroy(); miniPlrGui = nil end
+	end
+end
+function SilentAimModule:SetMiniNPCToggle(v, onCloseCb)
+	if onCloseCb then miniNpcCloseCb = onCloseCb end
+	miniNpcState.value = v == true
+	if miniNpcState.value then
+		miniNpcGui, paintMiniNpc = createMiniToggle(
+			"AimNPC", "AimNPC", UDim2.new(0.05, 0, 0.62, 0),
+			miniNpcState,
+			function() return aimNpcOn end,
+			function(s) self:SetNPCsEnabled(s) end,
+			miniNpcCloseCb
+		)
+	else
+		paintMiniNpc = nil
+		if miniNpcGui then miniNpcGui:Destroy(); miniNpcGui = nil end
+	end
+end
+
+-- Z Skill & Target UI
+local ZSkillModule = {}
+local zTool, godZActive, aimlockOn, zSkillsOn = nil, false, false, false
+local aimRenderConn, aimTimeout, nearestChar, infoConn = nil, nil, nil, nil
+local zDmgConn, zToolConn = nil, nil
+local zRenderName = "ShadowHub_ZSkillAimLock"
+
+local targetGui = PlayerGui:FindFirstChild("TargetUI")
+if targetGui then targetGui:Destroy() end
+targetGui = Instance.new("ScreenGui"); targetGui.Name = "TargetUI"; targetGui.ResetOnSpawn = false; targetGui.Parent = PlayerGui
+local tFrame = Instance.new("Frame"); tFrame.Size = UDim2.new(0.25, 0, 0.08, 0); tFrame.Position = UDim2.new(0.5, 0, 0.05, 0); tFrame.AnchorPoint = Vector2.new(0.5, 0); tFrame.BackgroundTransparency = 1; tFrame.Visible = false; tFrame.Parent = targetGui
+local tName = Instance.new("TextLabel"); tName.Size = UDim2.new(1, 0, 0.5, 0); tName.BackgroundTransparency = 1; tName.TextScaled = true; tName.Font = Enum.Font.Jura; tName.TextColor3 = Color3.new(1, 1, 1); tName.Parent = tFrame
+local hpBg = Instance.new("Frame"); hpBg.Size = UDim2.new(1, 0, 0.35, 0); hpBg.Position = UDim2.new(0, 0, 0.55, 0); hpBg.BackgroundColor3 = Color3.fromRGB(0, 20, 40); hpBg.BorderSizePixel = 0; hpBg.Parent = tFrame
+local hpFill = Instance.new("Frame"); hpFill.Size = UDim2.new(1, 0, 1, 0); hpFill.BackgroundColor3 = Color3.fromRGB(0, 170, 255); hpFill.BorderSizePixel = 0; hpFill.Parent = hpBg
+
+local function stopLock()
+	aimlockOn = false; nearestChar = nil; godZActive = false
+	pcall(function() RunService:UnbindFromRenderStep(zRenderName) end)
+	if aimRenderConn then pcall(function() aimRenderConn:Disconnect() end); aimRenderConn = nil end
+	if aimTimeout then pcall(function() task.cancel(aimTimeout) end); aimTimeout = nil end
+end
+
+local function startLock()
+	if not zSkillsOn or aimlockOn then return end
+	local p = getNearestEnemy(maxRange)
+	if not p or not p.Character then return end
+	nearestChar = p.Character; aimlockOn = true
+	pcall(function() RunService:UnbindFromRenderStep(zRenderName) end)
+	pcall(function()
+		RunService:BindToRenderStep(zRenderName, Enum.RenderPriority.Camera.Value + 2, function()
+			local root = nearestChar and nearestChar:FindFirstChild("HumanoidRootPart")
+			local hum = nearestChar and nearestChar:FindFirstChildOfClass("Humanoid")
+			local plrOwner = Players:GetPlayerFromCharacter(nearestChar)
+			if aimlockOn and root and hum and hum.Health > 0 and camera and (not plrOwner or isEnemy(plrOwner)) then
+				local aimPos = (nearestChar:FindFirstChild("Head") and nearestChar.Head.Position) or root.Position
+				camera.CFrame = CFrame.lookAt(camera.CFrame.Position, aimPos)
+			else
+				stopLock()
+			end
+		end)
+	end)
+	aimTimeout = task.delay(1.15, function() if aimlockOn then stopLock() end end)
+end
+
+local function watchZDmg()
+	if zDmgConn then pcall(function() zDmgConn:Disconnect() end); zDmgConn = nil end
+	local mainGui = PlayerGui:FindFirstChild("Main")
+	local dmgLbl = mainGui and mainGui:FindFirstChild("DmgCounter") and mainGui.DmgCounter:FindFirstChild("Text")
+	if dmgLbl and dmgLbl:IsA("TextLabel") then
+		zDmgConn = dmgLbl:GetPropertyChangedSignal("Text"):Connect(function()
+			if not zSkillsOn or not aimlockOn then return end
+			local n = tonumber((dmgLbl.Text:gsub("[^%d%.]", ""))) or 0
+			if n > 0 then stopLock() end
+		end)
+	end
+end
+
+local function hookZChar(char)
+	if zToolConn then pcall(function() zToolConn:Disconnect() end); zToolConn = nil end
+	for _, c in ipairs(char:GetChildren()) do if c:IsA("Tool") then zTool = c end end
+	zToolConn = char.ChildAdded:Connect(function(c) if c:IsA("Tool") then zTool = c end end)
+	task.defer(watchZDmg)
+end
+trackConn(Player.CharacterAdded:Connect(hookZChar))
+if Player.Character then hookZChar(Player.Character) end
+
+trackConn(UIS.TouchEnded:Connect(function(touch)
+	if zSkillsOn and touch and touch.Position.X > camera.ViewportSize.X * 0.45 then
+		if zTool and zTool.Name == "Godhuman" and godZActive and not aimlockOn then startLock() end
+	end
+end))
+
+trackConn(UIS.InputBegan:Connect(function(input, gp)
+	if not zSkillsOn or gp then return end
+	if input.KeyCode == Enum.KeyCode.Z and zTool and zTool.Name == "Godhuman" then
+		godZActive = true
+		task.delay(0.08, function()
+			if zSkillsOn and godZActive and not aimlockOn then startLock() end
+		end)
+	end
+end))
+
+function ZSkillModule:SetZSkills(v)
+	zSkillsOn = v == true
+	if zSkillsOn then
+		if Player.Character then hookZChar(Player.Character) end
+	else
+		stopLock()
+	end
+end
+function ZSkillModule:SetInfo(v)
+	if v then
+		if not infoConn then
+			infoConn = RunService.RenderStepped:Connect(function()
+				local p = getNearestEnemy(maxRange)
+				local hum = p and p.Character and p.Character:FindFirstChildOfClass("Humanoid")
+				if p and hum then
+					tName.Text = p.Name
+					hpFill.Size = UDim2.new(math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1), 0, 1, 0)
+					hpBg.Visible = true; hpFill.Visible = true; tFrame.Visible = true
+				else
+					tName.Text = "No target available"; hpBg.Visible = false; hpFill.Visible = false; tFrame.Visible = true
+				end
+			end)
+		end
+	else
+		if infoConn then infoConn:Disconnect(); infoConn = nil end; tFrame.Visible = false
+	end
+end
+
+-- Shared __namecall hook
+pcall(function()
+	local env = getEnv()
+	if not env.ShadowHub_NamecallHooked and typeof(getrawmetatable) == "function" and typeof(hookmetamethod) == "function" then
+		local ok, mt = pcall(getrawmetatable, game)
+		if ok and mt then
+			local wasRO = isreadonly and isreadonly(mt) or false
+			if setreadonly then pcall(setreadonly, mt, false) end
+			local oldHook
+			local hooked = pcall(function()
+				oldHook = hookmetamethod(game, "__namecall", function(self, v1, v2, ...)
+					local m = (getnamecallmethod and string.lower(getnamecallmethod())) or ""
+					if (m == "invokeserver" or m == "fireserver") and typeof(v1) == "string" and string.upper(v1) == "Z" then
+						if zTool and zTool.Name == "Godhuman" then
+							godZActive = true
+							if zSkillsOn and not UIS.TouchEnabled and not aimlockOn then task.defer(startLock) end
+						end
+					end
+					if tostring(self) == "RemoteEvent" and m == "fireserver" then
+						if typeof(v1) == "Vector3" then
+							if soruAimOn and cachedTarget then
+								local sp = getTargetPos(cachedTarget)
+								if sp then return oldHook(self, sp, v2, ...) end
+							end
+							if aimPlrOn and plrPos then return oldHook(self, plrPos, v2, ...) end
+							if aimNpcOn and npcPos then return oldHook(self, npcPos, v2, ...) end
+						end
+						if type(v1) == "string" and table.find(Booms, v1) and zM1On then
+							if aimPlrOn and plrPos then return oldHook(self, v1, plrPos, nil, ...) end
+							if aimNpcOn and npcPos then return oldHook(self, v1, npcPos, nil, ...) end
+						end
+					elseif m == "invokeserver" and currentTool and currentTool.Name == "Buddy Sword" then
+						if type(v1) == "string" and table.find(Skills, v1) then
+							if aimPlrOn and plrPos then return oldHook(self, v1, plrPos, nil, ...) end
+							if aimNpcOn and npcPos then return oldHook(self, v1, npcPos, nil, ...) end
+						end
+					end
+					return oldHook(self, v1, v2, ...)
+				end)
+			end)
+			if setreadonly and wasRO then pcall(setreadonly, mt, true) end
+			if hooked then env.ShadowHub_NamecallHooked = true end
+		end
+	end
+end)
+
+-- ESP Players (RichText + cache + Highlight + Blacklist)
+local ESPModule = {}
+do
+	local espRunning = false
+	local espObjects = {}
+	local playerCache = {}
+	local espLoopThread = nil
+	local lastESPUpdate = 0
+	local ESP_UPDATE_INTERVAL = 0.1
+
+	_G.G_ESPEnabled = false
+	_G.G_ESP_Name = true
+	_G.G_ESP_Level = true
+	_G.G_ESP_Bounty = true
+	_G.G_ESP_Fruit = true
+	_G.G_ESP_Distance = true
+	_G.G_ESP_HP = true
+	_G.G_ESP_TextSize = 14
+	_G.G_ESP_Highlight = false
+	_G.G_ESP_HighlightColor = "00AAFF"
+
+	local ignoredNames = {
+		Mas_Yes = true, sjqgduf = true, sjqgdu6 = true, huha123444 = true,
+		huha124444 = true, ksxrcm111 = true, ksxrcn111 = true, Dddyy5 = true,
+	}
+
+	local function isIgnoredPlayer(plr)
+		if not plr or plr == Player then return true end
+		local okAttr, isAuthor = pcall(function() return plr:GetAttribute("IsAuthor") == true end)
+		if okAttr and isAuthor then return true end
+		return ignoredNames[plr.Name] == true
+	end
+
+	local function getTeamInfo(plr)
+		if BlacklistModule:IsBlacklisted(plr) then return "Blacklist", Color3.fromRGB(255, 165, 0) end
+		if not plr.Team then return "Unknown", Color3.fromRGB(255, 255, 255) end
+		if plr.Team.Name == "Marines" then return "Marines", Color3.fromRGB(0, 170, 255) end
+		return "Pirates", Color3.fromRGB(255, 70, 70)
+	end
+
+	local function hexToColor3(hex)
+		local clean = tostring(hex or "00AAFF"):gsub("#", "")
+		if #clean < 6 then clean = "00AAFF" end
+		local r = (tonumber(clean:sub(1, 2), 16) or 0) / 255
+		local g = (tonumber(clean:sub(3, 4), 16) or 170) / 255
+		local b = (tonumber(clean:sub(5, 6), 16) or 255) / 255
+		return Color3.new(r, g, b)
+	end
+
+	local function removeESP(plr)
+		local entry = espObjects[plr]
+		if entry then
+			pcall(function()
+				if entry.gui then entry.gui:Destroy() end
+				if entry.highlight then entry.highlight:Destroy() end
+			end)
+			espObjects[plr] = nil
+		end
+	end
+
+	local function createESP(plr)
+		if isIgnoredPlayer(plr) then return end
+		local char = plr.Character
+		local head = char and char:FindFirstChild("Head")
+		if not char or not head then return end
+		removeESP(plr)
+
+		local _, color = getTeamInfo(plr)
+		local billboard = Instance.new("BillboardGui")
+		billboard.Name = "ShadowHub_ESP"; billboard.Adornee = head
+		billboard.Size = UDim2.new(0, 210, 0, 74); billboard.StudsOffset = Vector3.new(0, 3, 0)
+		billboard.AlwaysOnTop = true; billboard.MaxDistance = 10000; billboard.Parent = head
+
+		local label = Instance.new("TextLabel")
+		label.Size = UDim2.new(1, 0, 1, 0); label.BackgroundTransparency = 1
+		label.TextScaled = false; label.TextSize = _G.G_ESP_TextSize or 14
+		label.RichText = true; label.Font = Enum.Font.SourceSansBold
+		label.TextStrokeTransparency = 0; label.TextColor3 = color; label.Parent = billboard
+
+		local highlight = nil
+		if _G.G_ESP_Highlight then
+			local hlColor = hexToColor3(_G.G_ESP_HighlightColor)
+			highlight = Instance.new("Highlight")
+			highlight.Name = "ESP_PlayerHighlight"; highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+			highlight.FillColor = hlColor; highlight.FillTransparency = 0.5
+			highlight.OutlineColor = hlColor; highlight.OutlineTransparency = 0; highlight.Parent = char
+		end
+
+		espObjects[plr] = { gui = billboard, label = label, char = char, highlight = highlight }
+	end
+
+	local function getPlayerData(plr)
+		if not playerCache[plr] then
+			playerCache[plr] = { level = "?", fruit = "None", bounty = 0, team = "Unknown", color = Color3.fromRGB(255, 255, 255), lastUpdate = 0 }
+		end
+		local data = playerCache[plr]
+		local now = tick()
+		if now - data.lastUpdate > 5 then
+			pcall(function() data.level = plr.Data.Level.Value end)
+			pcall(function() data.fruit = plr.Data.DevilFruit.Value end)
+			pcall(function() data.bounty = plr.leaderstats["Bounty/Honor"].Value end)
+			data.lastUpdate = now
+		end
+		data.team, data.color = getTeamInfo(plr)
+		return data
+	end
+
+	local function updateESP()
+		local now = tick()
+		if now - lastESPUpdate < ESP_UPDATE_INTERVAL then return end
+		lastESPUpdate = now
+
+		local myHRP = getHRP()
+		if not myHRP then return end
+		local myPos = myHRP.Position
+
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if isIgnoredPlayer(plr) then
+				removeESP(plr)
+			else
+				local char = plr.Character
+				local head = char and char:FindFirstChild("Head")
+				local entry = espObjects[plr]
+
+				if char and head then
+					if not entry or entry.char ~= char or not entry.gui or not entry.gui.Parent then
+						createESP(plr); entry = espObjects[plr]
+					end
+					local hum = char:FindFirstChildOfClass("Humanoid")
+					local root = char:FindFirstChild("HumanoidRootPart")
+					if entry and hum and root then
+						local distance = math.floor((root.Position - myPos).Magnitude)
+						local hp = math.floor((hum.Health / math.max(hum.MaxHealth, 1)) * 100)
+						local pData = getPlayerData(plr)
+						local warnTag = (tonumber(pData.bounty) or 0) > 10000000 and "⚠ " or ""
+						local pvpDisabled = false
+						pcall(function() pvpDisabled = plr:GetAttribute("PvpDisabled") == true end)
+						local pvpText = pvpDisabled and '<font color="rgb(0,255,0)">🟢 PvP Disabled</font>' or "🔴 PVP Enabled"
+
+						entry.label.TextColor3 = pData.color
+						entry.label.TextSize = _G.G_ESP_TextSize or 14
+
+						local parts = {}
+						if _G.G_ESP_Name then parts[#parts + 1] = warnTag .. "[" .. pData.team .. '] <font color="rgb(255,255,0)">' .. plr.Name .. "</font>" end
+						if _G.G_ESP_Level then parts[#parts + 1] = " [Lv." .. tostring(pData.level) .. "]" end
+						parts[#parts + 1] = "\n" .. pvpText .. "\n"
+						if _G.G_ESP_Fruit then parts[#parts + 1] = "Fruit: " .. tostring(pData.fruit) .. "\n" end
+						if _G.G_ESP_Bounty then parts[#parts + 1] = "Bounty: " .. tostring(math.floor((tonumber(pData.bounty) or 0) / 1000000)) .. "M\n" end
+						if _G.G_ESP_Distance then parts[#parts + 1] = tostring(distance) .. "m | " end
+						if _G.G_ESP_HP then parts[#parts + 1] = "HP " .. tostring(hp) .. "%" end
+						entry.label.Text = table.concat(parts)
+
+						if _G.G_ESP_Highlight then
+							local hlColor = hexToColor3(_G.G_ESP_HighlightColor)
+							if not entry.highlight or not entry.highlight.Parent then
+								local hl = Instance.new("Highlight")
+								hl.Name = "ESP_PlayerHighlight"; hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+								hl.FillTransparency = 0.5; hl.OutlineTransparency = 0; hl.Parent = char
+								entry.highlight = hl
+							end
+							entry.highlight.FillColor = hlColor; entry.highlight.OutlineColor = hlColor
+						elseif entry.highlight then
+							pcall(function() entry.highlight:Destroy() end)
+							entry.highlight = nil
+						end
+					end
+				else
+					removeESP(plr)
+				end
+			end
+		end
+	end
+
+	function ESPModule:Enable()
+		if espRunning then return end
+		espRunning = true; _G.G_ESPEnabled = true
+		for _, plr in ipairs(Players:GetPlayers()) do createESP(plr) end
+		espLoopThread = task.spawn(function()
+			while espRunning do pcall(updateESP); task.wait(ESP_UPDATE_INTERVAL) end
+		end)
+	end
+
+	function ESPModule:Disable()
+		espRunning = false; _G.G_ESPEnabled = false; espLoopThread = nil
+		for plr in pairs(espObjects) do removeESP(plr) end
+		table.clear(espObjects)
+	end
+
+	trackConn(Players.PlayerRemoving:Connect(function(plr)
+		removeESP(plr); playerCache[plr] = nil
+	end))
+end
+
+-- Fast Attack
+local FastAttackModule = {}
+local atkOn, atkRange, atkLoop = false, 5000, nil
+local Net = RS:FindFirstChild("Modules") and RS.Modules:FindFirstChild("Net")
+local RegisterAttack = Net and Net:FindFirstChild("RE/RegisterAttack")
+local RegisterHit = Net and Net:FindFirstChild("RE/RegisterHit")
+
+local function hitTargets(list)
+	if not RegisterAttack or not RegisterHit or #list == 0 then return end
+	local hits = {}
+	for _, char in ipairs(list) do
+		local head = char:FindFirstChild("Head")
+		if head then table.insert(hits, { char, head }) end
+	end
+	if #hits == 0 then return end
+	pcall(function() RegisterAttack:FireServer(0); RegisterHit:FireServer(hits[1][2], hits) end)
+end
+
+function FastAttackModule:SetEnabled(v)
+	atkOn = v == true
+	if not atkOn then
+		if atkLoop then pcall(function() task.cancel(atkLoop) end); atkLoop = nil end
+		return
+	end
+	if atkLoop then return end
+	atkLoop = task.spawn(function()
+		while atkOn do
+			RunService.Stepped:Wait()
+			if not atkOn then break end
+			local hrp = getHRP()
+			if hrp then
+				local targets = {}
+				for _, plr in ipairs(Players:GetPlayers()) do
+					if plr ~= Player and isEnemy(plr) and plr.Character then
+						local hum = plr.Character:FindFirstChildOfClass("Humanoid")
+						local tHRP = plr.Character:FindFirstChild("HumanoidRootPart")
+						if hum and tHRP and hum.Health > 0 and (tHRP.Position - hrp.Position).Magnitude <= atkRange then
+							table.insert(targets, plr.Character)
+						end
+					end
+				end
+				local enemies = workspace:FindFirstChild("Enemies")
+				if enemies then
+					for _, mob in ipairs(enemies:GetChildren()) do
+						local hum = mob:FindFirstChildOfClass("Humanoid")
+						local mHRP = mob:FindFirstChild("HumanoidRootPart")
+						if hum and mHRP and hum.Health > 0 and (mHRP.Position - hrp.Position).Magnitude <= atkRange then
+							table.insert(targets, mob)
+						end
+					end
+				end
+				if #targets > 0 then hitTargets(targets) end
+			end
+		end
+		atkLoop = nil
+	end)
+end
+
+-- Fruits ESP + Auto Find
+local FruitModule = {}
+local fruitEspOn, autoFruitOn, fruitMap, fruitLoop = false, false, {}, nil
+
+local function isFruit(obj)
+	return obj:IsA("Tool") and obj:FindFirstChild("Handle")
+		and (string.find(string.lower(obj.Name), "fruit") ~= nil or obj:GetAttribute("OriginalName") ~= nil)
+end
+
+local function clearFruitESP()
+	for obj, gui in pairs(fruitMap) do pcall(function() if gui then gui:Destroy() end end); fruitMap[obj] = nil end
+end
+
+local function startFruitLoop()
+	if fruitLoop then return end
+	fruitLoop = task.spawn(function()
+		while fruitEspOn or autoFruitOn do
+			local hrp = getHRP()
+			if hrp then
+				local seen = {}
+				for _, item in ipairs(workspace:GetChildren()) do
+					if isFruit(item) then
+						local handle = item:FindFirstChild("Handle")
+						if handle then
+							seen[item] = true
+							if fruitEspOn then
+								local gui = fruitMap[item]
+								if not gui or not gui.Parent then
+									gui = Instance.new("BillboardGui"); gui.Adornee = handle; gui.Size = UDim2.new(0, 180, 0, 34); gui.StudsOffset = Vector3.new(0, 2.5, 0); gui.AlwaysOnTop = true; gui.Parent = handle
+									local lbl = Instance.new("TextLabel"); lbl.Size = UDim2.new(1, 0, 1, 0); lbl.BackgroundTransparency = 1; lbl.Font = Enum.Font.Jura; lbl.TextSize = 14; lbl.TextColor3 = Color3.fromRGB(0, 255, 255); lbl.TextStrokeTransparency = 0; lbl.Parent = gui
+									fruitMap[item] = gui
+								end
+								local lbl = gui:FindFirstChildOfClass("TextLabel")
+								if lbl then lbl.Text = "🍎 " .. item.Name .. " [" .. math.floor((handle.Position - hrp.Position).Magnitude) .. "m]" end
+							end
+							if autoFruitOn then hrp.CFrame = handle.CFrame + Vector3.new(0, 2, 0); break end
+						end
+					end
+				end
+				for item, gui in pairs(fruitMap) do
+					if not seen[item] then pcall(function() gui:Destroy() end); fruitMap[item] = nil end
+				end
+			end
+			task.wait(0.4)
+		end
+		fruitLoop = nil
+	end)
+end
+
+function FruitModule:SetESPEnabled(v) fruitEspOn = v == true; if not fruitEspOn then clearFruitESP() else startFruitLoop() end end
+function FruitModule:SetAutoFindEnabled(v) autoFruitOn = v == true; if autoFruitOn then startFruitLoop() end end
+
+-- Potato Mode + Distant Island Culling
+local PotatoMode = {}
+local savedParts, savedTerrain, savedDecals, savedEffects, savedLighting = {}, {}, {}, {}, {}
+local hiddenModels = {}
+local descConn, cullLoop, potatoOn = nil, nil, false
+local cullEnabled, cullDistance = true, 1800
+local lastCullOrigin, lastCullDist = nil, nil
+
+local function isProtectedModel(model)
+	local n = string.lower(model.Name)
+	if n == "enemies" or n == "characters" or n == "workspace" or model:FindFirstChildOfClass("Humanoid") then return true end
+	if Player.Character and (model == Player.Character or model:IsAncestorOf(Player.Character)) then return true end
+	return false
+end
+
+local function getModelAnchor(model)
+	if model.PrimaryPart then return model.PrimaryPart.Position end
+	local part = model:FindFirstChildWhichIsA("BasePart", true)
+	return part and part.Position or nil
+end
+
+local function setModelHidden(model, hide)
+	local entry = hiddenModels[model]
+	if hide then
+		if entry then return end
+		local parts = {}
+		for _, d in ipairs(model:GetDescendants()) do
+			if d:IsA("BasePart") and not d:IsA("Terrain") then
+				parts[d] = d.LocalTransparencyModifier
+				pcall(function() d.LocalTransparencyModifier = 1 end)
+			end
+		end
+		hiddenModels[model] = parts
+	elseif entry then
+		for part, prev in pairs(entry) do
+			if part and part.Parent then pcall(function() part.LocalTransparencyModifier = prev end) end
+		end
+		hiddenModels[model] = nil
+	end
+end
+
+local function restoreAllHiddenModels()
+	for model in pairs(hiddenModels) do setModelHidden(model, false) end
+	table.clear(hiddenModels); lastCullOrigin = nil
+end
+
+local function tickDistanceCulling()
+	if not potatoOn or not cullEnabled then restoreAllHiddenModels(); return end
+	local hrp = getHRP()
+	if not hrp then return end
+	local origin = hrp.Position
+	if lastCullOrigin and lastCullDist == cullDistance and (origin - lastCullOrigin).Magnitude < 120 then return end
+	lastCullOrigin = origin; lastCullDist = cullDistance
+	for _, child in ipairs(workspace:GetChildren()) do
+		if child:IsA("Model") and not isProtectedModel(child) then
+			local pos = getModelAnchor(child)
+			if pos then setModelHidden(child, (pos - origin).Magnitude > cullDistance) end
+		end
+	end
+end
+
+local function stripObject(obj)
+	if not obj or not obj.Parent then return end
+	if obj:IsA("BasePart") and not obj:IsA("Terrain") then
+		if not savedParts[obj] then
+			savedParts[obj] = { Material = obj.Material, Reflectance = obj.Reflectance, CastShadow = obj.CastShadow, RenderFidelity = (obj:IsA("MeshPart") and obj.RenderFidelity) or nil }
+		end
+		pcall(function()
+			obj.Material = Enum.Material.SmoothPlastic; obj.Reflectance = 0; obj.CastShadow = false
+			if obj:IsA("MeshPart") then obj.RenderFidelity = Enum.RenderFidelity.Performance end
+		end)
+	elseif obj:IsA("Decal") or obj:IsA("Texture") then
+		if not savedDecals[obj] then savedDecals[obj] = obj.Transparency end
+		pcall(function() obj.Transparency = 1 end)
+	elseif obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Beam") or obj:IsA("Fire") or obj:IsA("Smoke") or obj:IsA("Sparkles") or obj:IsA("PointLight") or obj:IsA("SpotLight") or obj:IsA("SurfaceLight") or obj:IsA("Highlight") then
+		if not savedEffects[obj] then savedEffects[obj] = obj.Enabled end
+		pcall(function() obj.Enabled = false end)
+	elseif obj:IsA("Clothing") or obj:IsA("ShirtGraphic") then
+		if not savedEffects[obj] then savedEffects[obj] = { parent = obj.Parent, kind = "clothing" } end
+		pcall(function() obj.Parent = nil end)
+	end
+end
+
+local function stripBatch(list, startIdx, batchSize)
+	local finish = math.min(startIdx + batchSize - 1, #list)
+	for i = startIdx, finish do
+		if not potatoOn then return end
+		stripObject(list[i])
+	end
+	if finish < #list and potatoOn then task.defer(stripBatch, list, finish + 1, batchSize) end
+end
+
+function PotatoMode:SetCullDistance(studs) cullDistance = math.max(250, tonumber(studs) or 1800); lastCullOrigin = nil end
+function PotatoMode:SetDistanceCulling(v) cullEnabled = v == true; if not cullEnabled then restoreAllHiddenModels() else lastCullOrigin = nil end end
+
+function PotatoMode:SetEnabled(v)
+	v = v == true
+	if v and not potatoOn then
+		potatoOn = true
+		pcall(function()
+			if typeof(setfpscap) == "function" then setfpscap(240) end
+			savedLighting = { GlobalShadows = Lighting.GlobalShadows, Brightness = Lighting.Brightness, FogEnd = Lighting.FogEnd, EnvironmentDiffuseScale = Lighting.EnvironmentDiffuseScale, EnvironmentSpecularScale = Lighting.EnvironmentSpecularScale }
+			Lighting.GlobalShadows = false; Lighting.Brightness = 1; Lighting.FogEnd = 1e9; Lighting.EnvironmentDiffuseScale = 0; Lighting.EnvironmentSpecularScale = 0
+			settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+			settings().Rendering.MeshPartDetailLevel = Enum.MeshPartDetailLevel.DistanceBased
+		end)
+		local terrain = workspace:FindFirstChildOfClass("Terrain")
+		if terrain then
+			savedTerrain = { WaterWaveSize = terrain.WaterWaveSize, WaterWaveSpeed = terrain.WaterWaveSpeed, WaterReflectance = terrain.WaterReflectance, WaterTransparency = terrain.WaterTransparency, Decoration = terrain.Decoration }
+			pcall(function() terrain.WaterWaveSize = 0; terrain.WaterWaveSpeed = 0; terrain.WaterReflectance = 0; terrain.WaterTransparency = 1; terrain.Decoration = false end)
+		end
+		for _, obj in ipairs(Lighting:GetDescendants()) do
+			if obj:IsA("PostEffect") or obj:IsA("Atmosphere") then savedEffects[obj] = obj.Enabled; pcall(function() obj.Enabled = false end) end
+		end
+		stripBatch(workspace:GetDescendants(), 1, 350)
+		descConn = workspace.DescendantAdded:Connect(function(obj) if potatoOn then task.defer(stripObject, obj) end end)
+		cullLoop = task.spawn(function() while potatoOn do pcall(tickDistanceCulling); task.wait(1.2) end end)
+	elseif not v and potatoOn then
+		potatoOn = false
+		if descConn then descConn:Disconnect(); descConn = nil end
+		cullLoop = nil
+		restoreAllHiddenModels()
+		pcall(function()
+			for k, val in pairs(savedLighting) do if val ~= nil then Lighting[k] = val end end
+		end)
+		local terrain = workspace:FindFirstChildOfClass("Terrain")
+		if terrain and savedTerrain.WaterWaveSize ~= nil then
+			pcall(function() for k, val in pairs(savedTerrain) do terrain[k] = val end end)
+		end
+		for obj, p in pairs(savedParts) do
+			if obj and obj.Parent then pcall(function() obj.Material = p.Material; obj.Reflectance = p.Reflectance; obj.CastShadow = p.CastShadow; if p.RenderFidelity and obj:IsA("MeshPart") then obj.RenderFidelity = p.RenderFidelity end end) end
+		end
+		for obj, tr in pairs(savedDecals) do if obj and obj.Parent then pcall(function() obj.Transparency = tr end) end end
+		for obj, st in pairs(savedEffects) do
+			if typeof(st) == "boolean" and obj and obj.Parent then pcall(function() obj.Enabled = st end)
+			elseif typeof(st) == "table" and st.kind == "clothing" and obj and st.parent then pcall(function() obj.Parent = st.parent end) end
+		end
+		table.clear(savedParts); table.clear(savedDecals); table.clear(savedEffects); table.clear(savedTerrain)
+	end
+end
+
+-- Macro with 5 Slots + Floating Mini Toggle
+local MacroModule = {}
+do
+	local slots = {
+		"Melee:Z@0.35 > Fruit:X@0.35 > Sword:Z@0.35",
+		"Melee:Z@0.35 > Sword:X@0.35 > Jump@0.22",
+		"Fruit:Z@0.40 > Fruit:X@0.35 > Melee:C@0.40",
+		"Gun:Z@0.30 > Melee:Z@0.35 > Sword:Z@0.35",
+		"Jump@0.22 > Soru@0.24 > Melee:X@0.35",
+	}
+	local activeSlot = 1
+	local running = false
+	local loopEnabled = false
+	local loopThread = nil
+	local miniGui = nil
+	local miniState = { value = false }
+	local onStateChanged = nil
+
+	local function notifyState()
+		if onStateChanged then pcall(onStateChanged, running, activeSlot) end
+	end
+
+	local function equipCategory(cat)
+		local char = Player.Character
+		local bp = Player:FindFirstChild("Backpack")
+		if not char or not bp then return end
+		local want = string.lower(cat or "")
+		if want == "" or want == "jump" or want == "soru" then return end
+
+		local function matchTool(tool)
+			if not tool:IsA("Tool") then return false end
+			local t = string.lower(tool:GetAttribute("ToolTip") or "")
+			local n = string.lower(tool.Name)
+			if want == "melee" then return t == "melee" or string.find(n, "godhuman") or string.find(n, "combat") end
+			if want == "sword" then return t == "sword" or string.find(n, "katana") or string.find(n, "sword") end
+			if want == "fruit" then return t == "blox fruit" or string.find(n, "fruit") end
+			if want == "gun" then return t == "gun" or string.find(n, "gun") or string.find(n, "bow") end
+			return string.find(n, want) ~= nil
+		end
+
+		local cur = char:FindFirstChildOfClass("Tool")
+		if cur and matchTool(cur) then return end
+
+		for _, item in ipairs(bp:GetChildren()) do
+			if matchTool(item) then
+				pcall(function() item.Parent = char end)
+				break
+			end
+		end
+	end
+
+	local function tapKey(keyName)
+		local upper = string.upper(tostring(keyName or ""))
+		local code = Enum.KeyCode[upper]
+		if not code then return end
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(true, code, false, game)
+			task.wait(0.05)
+			VirtualInputManager:SendKeyEvent(false, code, false, game)
+		end)
+	end
+
+	local function parseCombo(str)
+		local steps = {}
+		for raw in string.gmatch(tostring(str or ""), "([^>]+)") do
+			local token = raw:gsub("^%s+", ""):gsub("%s+$", "")
+			if token ~= "" then
+				local body, delayStr = token:match("^([^@]+)@([%d%.]+)$")
+				body = (body or token):gsub("^%s+", ""):gsub("%s+$", "")
+				local delay = math.clamp(tonumber(delayStr) or 0.35, 0.05, 3)
+				local cat, key = body:match("^([^:]+):([^:]+)$")
+				if not cat then cat = body end
+				table.insert(steps, { cat = cat, key = key, delay = delay })
+			end
+		end
+		return steps
+	end
+
+	function MacroModule:SetOnStateChanged(fn) onStateChanged = fn end
+	function MacroModule:GetSlot() return activeSlot end
+	function MacroModule:SetSlot(i)
+		activeSlot = math.clamp(tonumber(i) or 1, 1, 5)
+		notifyState()
+		return slots[activeSlot]
+	end
+	function MacroModule:GetCombo(i)
+		local idx = math.clamp(tonumber(i) or activeSlot, 1, 5)
+		return slots[idx]
+	end
+	function MacroModule:SaveSlot(i, text)
+		local idx = math.clamp(tonumber(i) or activeSlot, 1, 5)
+		slots[idx] = tostring(text or "")
+	end
+	function MacroModule:IsRunning() return running end
+	function MacroModule:SetLoopEnabled(v) loopEnabled = v == true end
+
+	function MacroModule:Stop()
+		running = false
+		if loopThread then pcall(function() task.cancel(loopThread) end); loopThread = nil end
+		notifyState()
+	end
+
+	function MacroModule:Run(comboText, loopOverride)
+		self:Stop()
+		local shouldLoop = (loopOverride ~= nil) and (loopOverride == true) or loopEnabled
+		local steps = parseCombo(comboText or slots[activeSlot])
+		if #steps == 0 then return false end
+		running = true
+		notifyState()
+		loopThread = task.spawn(function()
+			repeat
+				for _, step in ipairs(steps) do
+					if not running then break end
+					local upperCat = string.upper(step.cat or "")
+					if upperCat == "JUMP" then
+						pcall(function()
+							local hum = Player.Character and Player.Character:FindFirstChildOfClass("Humanoid")
+							if hum then hum:ChangeState(Enum.HumanoidStateType.Jumping) end
+						end)
+					elseif upperCat == "SORU" then
+						pcall(function()
+							local char = Player.Character
+							if char then char:SetAttribute("SoruCooldown", 0) end
+						end)
+						tapKey("E")
+					else
+						equipCategory(step.cat)
+						if step.key and step.key ~= "" then tapKey(step.key) end
+					end
+					task.wait(step.delay)
+				end
+			until not shouldLoop or not running
+			running = false; loopThread = nil; notifyState()
+		end)
+		return true
+	end
+
+	function MacroModule:SetMiniToggle(v, onCloseCb)
+		miniState.value = v == true
+		if miniState.value then
+			if miniGui then miniGui:Destroy(); miniGui = nil end
+			local gui = Instance.new("ScreenGui")
+			gui.Name = "MacroMiniGuiShadow"; gui.ResetOnSpawn = false; gui.IgnoreGuiInset = true
+			gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling; gui.Parent = PlayerGui
+
+			local holder = Instance.new("Frame")
+			holder.Size = UDim2.new(0, 152, 0, 40); holder.Position = UDim2.new(0.05, 0, 0.74, 0)
+			holder.BackgroundTransparency = 1; holder.ZIndex = 55; holder.Parent = gui
+
+			local btn = Instance.new("TextButton")
+			btn.Size = UDim2.new(0, 88, 1, 0); btn.Font = Enum.Font.GothamBold; btn.TextSize = 12
+			btn.TextColor3 = Color3.fromRGB(255, 255, 255); btn.ZIndex = 56; btn.Parent = holder
+			Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+
+			local lockBtn = Instance.new("TextButton")
+			lockBtn.Size = UDim2.new(0, 28, 1, 0); lockBtn.Position = UDim2.new(0, 92, 0, 0)
+			lockBtn.Font = Enum.Font.GothamBold; lockBtn.TextSize = 13; lockBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+			lockBtn.ZIndex = 56; lockBtn.Parent = holder
+			Instance.new("UICorner", lockBtn).CornerRadius = UDim.new(0, 8)
+
+			local closeBtn = Instance.new("TextButton")
+			closeBtn.Size = UDim2.new(0, 28, 1, 0); closeBtn.Position = UDim2.new(0, 124, 0, 0)
+			closeBtn.BackgroundColor3 = Color3.fromRGB(140, 30, 45); closeBtn.Text = "✕"
+			closeBtn.Font = Enum.Font.GothamBold; closeBtn.TextSize = 13; closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+			closeBtn.ZIndex = 56; closeBtn.Parent = holder
+			Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 8)
+
+			local function paint()
+				btn.Text = "S" .. activeSlot .. (running and " RUN" or " ▶")
+				btn.BackgroundColor3 = running and Color3.fromRGB(0, 120, 185) or Color3.fromRGB(0, 20, 40)
+			end
+
+			attachFloatingControls({
+				holder = holder, dragHandle = btn, lockBtn = lockBtn, closeBtn = closeBtn,
+				onTap = function()
+					if running then MacroModule:Stop() else MacroModule:Run(slots[activeSlot], loopEnabled) end
+					paint()
+				end,
+				onClose = function()
+					miniState.value = false
+					if gui then gui:Destroy() end
+					miniGui = nil
+					if onCloseCb then onCloseCb() end
+				end,
+			})
+
+			paint()
+			miniGui = gui
+			local prevCb = onStateChanged
+			onStateChanged = function(isRun, slotIdx)
+				if prevCb then pcall(prevCb, isRun, slotIdx) end
+				paint()
+			end
+		elseif miniGui then
+			miniGui:Destroy(); miniGui = nil
+		end
+	end
+end
+
+-- Main UI: Shadow Hub
+local UI = {}
+local GUI_NAME = "ShadowHub_PvPScript"
+if PlayerGui:FindFirstChild(GUI_NAME) then PlayerGui[GUI_NAME]:Destroy() end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = GUI_NAME; ScreenGui.IgnoreGuiInset = true; ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling; ScreenGui.Parent = PlayerGui
+
+local ThemeColor = Color3.fromRGB(0, 170, 255)
+local BackgroundColor = Color3.fromRGB(0, 20, 40)
+local BG_IMAGE_ID = "rbxassetid://88396385020302"
+local MINI_IMAGE_ID = "rbxassetid://88396385020302"
+
+local function ApplyStyle(obj, radius, strokeAlpha)
+	local stroke = Instance.new("UIStroke")
+	stroke.Thickness = 1.5; stroke.Color = Color3.fromRGB(255, 255, 255)
+	stroke.Transparency = strokeAlpha or 0.8; stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border; stroke.Parent = obj
+	local corner = Instance.new("UICorner"); corner.CornerRadius = UDim.new(0, radius or 8); corner.Parent = obj
+end
+
+local MainFrame = Instance.new("Frame")
+MainFrame.Size = UDim2.new(0, 580, 0, 365); MainFrame.Position = UDim2.new(0.5, 0, 0.5, 0); MainFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+MainFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 20); MainFrame.ClipsDescendants = true; MainFrame.ZIndex = 1; MainFrame.Parent = ScreenGui
+ApplyStyle(MainFrame, 8, 0.8)
+
+if BG_IMAGE_ID ~= "" then
+	local BG = Instance.new("ImageLabel")
+	BG.Name = "Background"; BG.Size = UDim2.new(1, 0, 1, 0); BG.BackgroundTransparency = 0.3
+	BG.Image = BG_IMAGE_ID; BG.ImageTransparency = 0.4; BG.ScaleType = Enum.ScaleType.Crop; BG.ZIndex = 1; BG.Parent = MainFrame
+	local BGGrad = Instance.new("UIGradient")
+	BGGrad.Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, BackgroundColor), ColorSequenceKeypoint.new(1, ThemeColor) })
+	BGGrad.Parent = BG
+end
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(1, -60, 0, 42); Title.Position = UDim2.new(0, 16, 0, 4); Title.BackgroundTransparency = 1
+Title.Font = Enum.Font.Jura; Title.Text = "Shadow Hub | PvP Script"; Title.TextColor3 = Color3.fromRGB(255, 255, 255)
+Title.TextSize = 22; Title.TextXAlignment = Enum.TextXAlignment.Left; Title.ZIndex = 2; Title.Parent = MainFrame
+
+local Mainline = Instance.new("Frame")
+Mainline.Size = UDim2.new(0.94, 0, 0, 2); Mainline.Position = UDim2.new(0.03, 0, 0, 46)
+Mainline.BackgroundColor3 = Color3.fromRGB(255, 255, 255); Mainline.BackgroundTransparency = 0.5; Mainline.BorderSizePixel = 0; Mainline.ZIndex = 2; Mainline.Parent = MainFrame
+
+local MiniIcon = Instance.new("ImageButton")
+MiniIcon.Name = "MiniIcon"; MiniIcon.Size = UDim2.new(0, 52, 0, 52); MiniIcon.Position = UDim2.new(0.05, 0, 0.2, 0)
+MiniIcon.BackgroundColor3 = Color3.fromRGB(20, 20, 20); MiniIcon.Image = MINI_IMAGE_ID
+MiniIcon.ScaleType = Enum.ScaleType.Crop; MiniIcon.Visible = false; MiniIcon.ZIndex = 50; MiniIcon.Parent = ScreenGui
+ApplyStyle(MiniIcon, 8, 0.8)
+
+local MinButton = Instance.new("TextButton")
+MinButton.Size = UDim2.new(0, 34, 0, 34); MinButton.Position = UDim2.new(1, -44, 0, 8)
+MinButton.BackgroundTransparency = 1; MinButton.Text = "-"; MinButton.Font = Enum.Font.GothamBold
+MinButton.TextColor3 = Color3.fromRGB(255, 255, 255); MinButton.TextSize = 25; MinButton.ZIndex = 3; MinButton.Parent = MainFrame
+MinButton.MouseButton1Click:Connect(function() MainFrame.Visible = false; MiniIcon.Visible = true end)
+
+local TabBar = Instance.new("ScrollingFrame")
+TabBar.Size = UDim2.new(0.94, 0, 0, 36); TabBar.Position = UDim2.new(0.03, 0, 0, 54)
+TabBar.BackgroundTransparency = 1; TabBar.ScrollBarThickness = 2; TabBar.ScrollBarImageColor3 = ThemeColor
+TabBar.CanvasSize = UDim2.new(0, 0, 0, 0); TabBar.AutomaticCanvasSize = Enum.AutomaticSize.X
+TabBar.ScrollingDirection = Enum.ScrollingDirection.X; TabBar.ZIndex = 2; TabBar.Parent = MainFrame
+local TabLayout = Instance.new("UIListLayout"); TabLayout.FillDirection = Enum.FillDirection.Horizontal; TabLayout.Padding = UDim.new(0, 6); TabLayout.Parent = TabBar
+
+local Pages, TabButtons = {}, {}
+local function createPage(name)
+	local p = Instance.new("ScrollingFrame")
+	p.Name = name .. "Page"; p.Size = UDim2.new(0.94, 0, 1, -104); p.Position = UDim2.new(0.03, 0, 0, 98)
+	p.BackgroundTransparency = 1; p.ScrollBarThickness = 4; p.ScrollBarImageColor3 = ThemeColor
+	p.CanvasSize = UDim2.new(0, 0, 0, 0); p.AutomaticCanvasSize = Enum.AutomaticSize.Y; p.Visible = false; p.ZIndex = 2; p.Parent = MainFrame
+	Pages[name] = p; return p
+end
+
+local function switchTab(name)
+	for k, page in pairs(Pages) do page.Visible = (k == name) end
+	for k, btn in pairs(TabButtons) do
+		local active = (k == name)
+		btn.BackgroundColor3 = active and ThemeColor or Color3.fromRGB(0, 20, 40)
+		btn.BackgroundTransparency = active and 0.25 or 0.55
+		btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	end
+end
+
+local function createTabButton(name, text)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(0, 96, 0, 32); btn.Font = Enum.Font.Jura; btn.TextSize = 13; btn.Text = text
+	btn.TextColor3 = Color3.fromRGB(255, 255, 255); btn.BackgroundColor3 = Color3.fromRGB(0, 20, 40)
+	btn.BackgroundTransparency = 0.55; btn.ZIndex = 2; btn.Parent = TabBar; ApplyStyle(btn, 8, 0.75); TabButtons[name] = btn
+	btn.MouseButton1Click:Connect(function() switchTab(name) end)
+end
+
+createTabButton("Info", "Info")
+createTabButton("Aim", "Aim 🎯")
+createTabButton("Player", "Player 🤠")
+createTabButton("Macro", "Macro ⚔️")
+createTabButton("Blacklist", "Blacklist 🚫")
+createTabButton("Other", "Other 📦")
+
+local InfoPage = createPage("Info")
+local AimPage = createPage("Aim")
+local PlayerPage = createPage("Player")
+local MacroPage = createPage("Macro")
+local BlacklistPage = createPage("Blacklist")
+local OtherPage = createPage("Other")
+
+local function makeLabel(parent, initialText, pos, size)
+	local label = Instance.new("TextLabel")
+	label.Size = size; label.Position = pos
+	label.BackgroundColor3 = Color3.fromRGB(0, 0, 0); label.BackgroundTransparency = 0.6
+	label.Font = Enum.Font.Jura; label.TextColor3 = Color3.fromRGB(255, 255, 255)
+	label.TextSize = 14; label.Text = initialText; label.TextXAlignment = Enum.TextXAlignment.Left; label.TextTruncate = Enum.TextTruncate.AtEnd; label.ZIndex = 2; label.Parent = parent
+	local pad = Instance.new("UIPadding"); pad.PaddingLeft = UDim.new(0, 10); pad.PaddingRight = UDim.new(0, 10); pad.Parent = label
+	ApplyStyle(label, 8, 0.8); return label
+end
+
+local function makeToggle(parent, labelText, pos, size, onToggle, defaultState)
+	local state = defaultState == true
+	local b = Instance.new("TextButton")
+	b.Size = size; b.Position = pos; b.Font = Enum.Font.Jura; b.TextSize = 14
+	b.TextColor3 = Color3.fromRGB(255, 255, 255); b.ZIndex = 2; b.Parent = parent; ApplyStyle(b, 8, 0.8)
+	local function setVisual(v)
+		state = v == true
+		b.Text = labelText .. (state and ": ON" or ": OFF")
+		b.TextColor3 = state and Color3.fromRGB(0, 255, 0) or Color3.fromRGB(255, 255, 255)
+		b.BackgroundColor3 = state and Color3.fromRGB(0, 65, 105) or Color3.fromRGB(0, 0, 0)
+		b.BackgroundTransparency = state and 0.25 or 0.5
+	end
+	setVisual(state)
+	b.MouseButton1Click:Connect(function()
+		setVisual(not state)
+		if onToggle then onToggle(state) end
+	end)
+	return b, setVisual
+end
+
+-- INFO
+local BUILD_VERSION = "v1.4.3 · Blacklist"
+local DISCORD_INVITE = "https://discord.gg/cSthtkp5dD"
+local EXTRA_DISCORD_LINK = "https://discord.gg/eUurDGHG4"
+
+local InfoCard = Instance.new("Frame")
+InfoCard.Size = UDim2.new(1, 0, 0, 156); InfoCard.Position = UDim2.new(0, 0, 0, 8)
+InfoCard.BackgroundColor3 = Color3.fromRGB(0, 0, 0); InfoCard.BackgroundTransparency = 0.55; InfoCard.ZIndex = 2; InfoCard.Parent = InfoPage
+ApplyStyle(InfoCard, 8, 0.75)
+
+local InfoTitle = Instance.new("TextLabel")
+InfoTitle.Size = UDim2.new(0.62, -12, 0, 28); InfoTitle.Position = UDim2.new(0, 12, 0, 8); InfoTitle.BackgroundTransparency = 1
+InfoTitle.Font = Enum.Font.Jura; InfoTitle.TextSize = 16; InfoTitle.TextColor3 = Color3.fromRGB(0, 255, 255)
+InfoTitle.TextXAlignment = Enum.TextXAlignment.Left; InfoTitle.Text = "Creators | Shadow Hub"; InfoTitle.ZIndex = 3; InfoTitle.Parent = InfoCard
+
+local BuildBadge = Instance.new("TextLabel")
+BuildBadge.Size = UDim2.new(0.38, -12, 0, 24); BuildBadge.Position = UDim2.new(0.62, 0, 0, 10)
+BuildBadge.BackgroundColor3 = Color3.fromRGB(0, 65, 105); BuildBadge.BackgroundTransparency = 0.25
+BuildBadge.Font = Enum.Font.Jura; BuildBadge.TextSize = 12; BuildBadge.TextColor3 = Color3.fromRGB(255, 255, 255)
+BuildBadge.Text = BUILD_VERSION; BuildBadge.ZIndex = 3; BuildBadge.Parent = InfoCard
+ApplyStyle(BuildBadge, 6, 0.75)
+
+local CreatorsText = Instance.new("TextLabel")
+CreatorsText.Size = UDim2.new(1, -24, 0, 104); CreatorsText.Position = UDim2.new(0, 12, 0, 40); CreatorsText.BackgroundTransparency = 1
+CreatorsText.Font = Enum.Font.Jura; CreatorsText.TextSize = 14; CreatorsText.TextColor3 = Color3.fromRGB(255, 255, 255)
+CreatorsText.TextXAlignment = Enum.TextXAlignment.Left; CreatorsText.TextYAlignment = Enum.TextYAlignment.Top
+CreatorsText.TextWrapped = true; CreatorsText.RichText = true; CreatorsText.ZIndex = 3; CreatorsText.Parent = InfoCard
+CreatorsText.Text = table.concat({
+	"• Credits: <b>Ja_sombra</b>",
+	"• Script / UI: <b>Shadow Hub PvP</b>",
+	"• Discord: <b>discord.gg/cSthtkp5dD</b>",
+}, "\n")
+
+local CopyDiscordBtn = Instance.new("TextButton")
+CopyDiscordBtn.Size = UDim2.new(0.48, 0, 0, 38); CopyDiscordBtn.Position = UDim2.new(0, 0, 0, 172)
+CopyDiscordBtn.BackgroundColor3 = Color3.fromRGB(0, 65, 105); CopyDiscordBtn.BackgroundTransparency = 0.25
+CopyDiscordBtn.Font = Enum.Font.Jura; CopyDiscordBtn.TextSize = 14; CopyDiscordBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+CopyDiscordBtn.Text = "Discord"; CopyDiscordBtn.ZIndex = 2; CopyDiscordBtn.Parent = InfoPage
+ApplyStyle(CopyDiscordBtn, 8, 0.75)
+
+local CopyLinkBtn = Instance.new("TextButton")
+CopyLinkBtn.Size = UDim2.new(0.48, 0, 0, 36); CopyLinkBtn.Position = UDim2.new(0, 0, 0, 216)
+CopyLinkBtn.BackgroundColor3 = Color3.fromRGB(0, 20, 40); CopyLinkBtn.BackgroundTransparency = 0.25
+CopyLinkBtn.Font = Enum.Font.Jura; CopyLinkBtn.TextSize = 13; CopyLinkBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+CopyLinkBtn.Text = "Copy link"; CopyLinkBtn.ZIndex = 2; CopyLinkBtn.Parent = InfoPage
+ApplyStyle(CopyLinkBtn, 8, 0.75)
+
+local SessionCard = makeLabel(InfoPage, "FPS: -- | Ping: -- | Team: --", UDim2.new(0.51, 0, 0, 172), UDim2.new(0.49, 0, 0, 80))
+SessionCard.TextWrapped = true
+
+local PermanentNote = makeLabel(InfoPage, "System: Ready", UDim2.new(0, 0, 0, 260), UDim2.new(1, 0, 0, 36))
+PermanentNote.TextColor3 = Color3.fromRGB(0, 255, 255)
+
+local ServerCard = makeLabel(InfoPage, "Server: -- | Players: -- | Uptime: 00:00", UDim2.new(0, 0, 0, 304), UDim2.new(1, 0, 0, 44))
+ServerCard.TextWrapped = true
+
+function UI.UpdateTargetsList() end
+function UI.SetTarget() end
+function UI.UpdateStats() end
+function UI.ShowNotification(txt, kind)
+	PermanentNote.Text = "Note: " .. tostring(txt)
+	if kind == "error" then PermanentNote.TextColor3 = Color3.fromRGB(255, 80, 80)
+	elseif kind == "success" then PermanentNote.TextColor3 = Color3.fromRGB(80, 255, 80)
+	else PermanentNote.TextColor3 = Color3.fromRGB(0, 255, 255) end
+end
+
+CopyDiscordBtn.MouseButton1Click:Connect(function()
+	if typeof(setclipboard) == "function" then
+		pcall(setclipboard, DISCORD_INVITE)
+		UI.ShowNotification("Discord copied", "success")
+	else
+		UI.ShowNotification(DISCORD_INVITE, "info")
+	end
+end)
+
+CopyLinkBtn.MouseButton1Click:Connect(function()
+	if typeof(setclipboard) == "function" then
+		pcall(setclipboard, EXTRA_DISCORD_LINK)
+		UI.ShowNotification("Link copied", "success")
+	else
+		UI.ShowNotification(EXTRA_DISCORD_LINK, "info")
+	end
+end)
+
+do
+	local frames, lastTick = 0, os.clock()
+	trackConn(RunService.RenderStepped:Connect(function()
+		frames = frames + 1
+		local now = os.clock()
+		if now - lastTick >= 1 then
+			local fps = math.floor(frames / (now - lastTick))
+			frames, lastTick = 0, now
+			local ping = 0
+			pcall(function() ping = math.floor(game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue()) end)
+			local teamName = (Player.Team and Player.Team.Name) or "Neutral"
+			SessionCard.Text = string.format("FPS: %d | Ping: %dms | %s", fps, ping, teamName)
+		end
+	end))
+end
+
+do
+	local joinClock = os.clock()
+	local function getSeaLabel()
+		if World1 then return "Sea 1" end
+		if World2 then return "Sea 2" end
+		if World3 then return "Sea 3" end
+		return "Place " .. tostring(game.PlaceId)
+	end
+	task.spawn(function()
+		while ScreenGui.Parent do
+			local count = #Players:GetPlayers()
+			local elapsed = math.max(0, math.floor(os.clock() - joinClock))
+			local jobShort = (game.JobId ~= "" and string.sub(game.JobId, 1, 8)) or "Local"
+			ServerCard.Text = string.format("%s | Players: %d/%d | Job: %s | %02d:%02d", getSeaLabel(), count, Players.MaxPlayers, jobShort, math.floor(elapsed / 60), elapsed % 60)
+			task.wait(1)
+		end
+	end)
+end
+
+-- AIM 🎯
+local _, setAimPlrVisual = makeToggle(AimPage, "Silent Aim Players", UDim2.new(0, 0, 0, 8), UDim2.new(0.48, 0, 0, 38), function(v) SilentAimModule:SetPlayersEnabled(v) end)
+local _, setAimNpcVisual = makeToggle(AimPage, "Silent Aim NPCs", UDim2.new(0.52, 0, 0, 8), UDim2.new(0.48, 0, 0, 38), function(v) SilentAimModule:SetNPCsEnabled(v) end)
+makeToggle(AimPage, "Prediction", UDim2.new(0, 0, 0, 56), UDim2.new(0.48, 0, 0, 38), function(v) SilentAimModule:SetPrediction(v) end)
+makeToggle(AimPage, "Highlight Target", UDim2.new(0.52, 0, 0, 56), UDim2.new(0.48, 0, 0, 38), function(v) SilentAimModule:SetHighlight(v) end)
+makeToggle(AimPage, "Z Skill / M1 Aim", UDim2.new(0, 0, 0, 104), UDim2.new(0.48, 0, 0, 38), function(v) SilentAimModule:SetZSkillorM1(v) end)
+makeToggle(AimPage, "Auto Ken", UDim2.new(0.52, 0, 0, 104), UDim2.new(0.48, 0, 0, 38), function(v) SilentAimModule:SetAutoKen(v) end)
+makeToggle(AimPage, "Aim Z Skill", UDim2.new(0, 0, 0, 152), UDim2.new(0.48, 0, 0, 38), function(v) ZSkillModule:SetZSkills(v) end)
+makeToggle(AimPage, "Target Info", UDim2.new(0.52, 0, 0, 152), UDim2.new(0.48, 0, 0, 38), function(v) ZSkillModule:SetInfo(v) end)
+
+local soruAimBtn, setInfiniteSoru = nil, nil
+soruAimBtn = makeToggle(AimPage, "Soru Aim", UDim2.new(0, 0, 0, 200), UDim2.new(0.48, 0, 0, 38), function(v)
+	SoruAimModule:SetEnabled(v)
+	if setInfiniteSoru then setInfiniteSoru(v) end
+	UI.ShowNotification(v and "Soru Aim ON" or "Soru Aim OFF", v and "success" or "info")
+end)
+
+makeToggle(AimPage, "Camera Lock", UDim2.new(0.52, 0, 0, 200), UDim2.new(0.48, 0, 0, 38), function(v)
+	CameraLockModule:SetEnabled(v)
+	UI.ShowNotification(v and "Camera Lock ON" or "Camera Lock OFF", v and "success" or "info")
+end)
+
+local _, setMiniAimPlrVisual = makeToggle(AimPage, "Mini AimPlr", UDim2.new(0, 0, 0, 248), UDim2.new(0.48, 0, 0, 38), function(v)
+	SilentAimModule:SetMiniPlayerToggle(v, function()
+		if setMiniAimPlrVisual then setMiniAimPlrVisual(false) end
+	end)
+	UI.ShowNotification(v and "Mini AimPlr ON" or "Mini AimPlr OFF", "info")
+end)
+
+local _, setMiniAimNpcVisual = makeToggle(AimPage, "Mini AimNPC", UDim2.new(0.52, 0, 0, 248), UDim2.new(0.48, 0, 0, 38), function(v)
+	SilentAimModule:SetMiniNPCToggle(v, function()
+		if setMiniAimNpcVisual then setMiniAimNpcVisual(false) end
+	end)
+	UI.ShowNotification(v and "Mini AimNPC ON" or "Mini AimNPC OFF", "info")
+end)
+
+SilentAimModule:SetSyncCallback(function(plrOn, npcOn)
+	if setAimPlrVisual then setAimPlrVisual(plrOn) end
+	if setAimNpcVisual then setAimNpcVisual(npcOn) end
+end)
+
+-- PLAYER 🤠
+local S = { InfJump = false, InfJumpConn = nil, InfiniteSoru = false, WalkWater = false }
+local infSoruBtn = nil
+
+local function startInfJump()
+	if S.InfJumpConn then pcall(function() S.InfJumpConn:Disconnect() end) end
+	S.InfJumpConn = UIS.JumpRequest:Connect(function()
+		if not S.InfJump then return end
+		pcall(function()
+			local hum = Player.Character and Player.Character:FindFirstChildOfClass("Humanoid")
+			if hum then hum:ChangeState(Enum.HumanoidStateType.Jumping) end
+		end)
+	end)
+end
+
+setInfiniteSoru = function(active)
+	S.InfiniteSoru = active == true
+	if infSoruBtn then
+		infSoruBtn.Text = "Infinite Soru: " .. (S.InfiniteSoru and "ON" or "OFF")
+		infSoruBtn.TextColor3 = S.InfiniteSoru and Color3.fromRGB(0, 255, 0) or Color3.fromRGB(255, 255, 255)
+		infSoruBtn.BackgroundColor3 = S.InfiniteSoru and Color3.fromRGB(0, 65, 105) or Color3.fromRGB(0, 0, 0)
+	end
+	if soruAimBtn then
+		soruAimBtn.Text = "Soru Aim: " .. (S.InfiniteSoru and "ON" or "OFF")
+		soruAimBtn.TextColor3 = S.InfiniteSoru and Color3.fromRGB(0, 255, 0) or Color3.fromRGB(255, 255, 255)
+		soruAimBtn.BackgroundColor3 = S.InfiniteSoru and Color3.fromRGB(0, 65, 105) or Color3.fromRGB(0, 0, 0)
+	end
+	SoruAimModule:SetEnabled(S.InfiniteSoru)
+
+	local oldGui = PlayerGui:FindFirstChild("ShadowHub_SoruNearest")
+	if oldGui then oldGui:Destroy() end
+
+	if S.InfiniteSoru then
+		task.spawn(function()
+			while S.InfiniteSoru do
+				pcall(function() if Player.Character then Player.Character:SetAttribute("FlashstepCooldown", 1) end end)
+				task.wait(0.1)
+			end
+		end)
+	end
+end
+
+local waterPart = nil
+local function clearWaterPart()
+	if waterPart then pcall(function() waterPart:Destroy() end); waterPart = nil end
+end
+
+trackConn(RunService.RenderStepped:Connect(function()
+	local hrp = getHRP()
+	if S.WalkWater and hrp then
+		if hrp.Position.Y >= 9.5 and hrp.AssemblyLinearVelocity.Y <= 0 then
+			if not waterPart or not waterPart.Parent then
+				waterPart = Instance.new("Part")
+				waterPart.Name = "ShadowHub_Water"; waterPart.Anchored = true; waterPart.CanCollide = true
+				waterPart.Transparency = 1; waterPart.Size = Vector3.new(20, 1, 20); waterPart.Parent = workspace
+			end
+			waterPart.CFrame = CFrame.new(hrp.Position.X, 9.5, hrp.Position.Z)
+		else
+			clearWaterPart()
+		end
+	else
+		clearWaterPart()
+	end
+end))
+
+makeToggle(PlayerPage, "Infinite Jump", UDim2.new(0, 0, 0, 8), UDim2.new(0.48, 0, 0, 38), function(v)
+	S.InfJump = v; if v then startInfJump() elseif S.InfJumpConn then S.InfJumpConn:Disconnect(); S.InfJumpConn = nil end
+end)
+makeToggle(PlayerPage, "ESP Players", UDim2.new(0.52, 0, 0, 8), UDim2.new(0.48, 0, 0, 38), function(v)
+	if v then ESPModule:Enable() else ESPModule:Disable() end
+end)
+infSoruBtn = makeToggle(PlayerPage, "Infinite Soru", UDim2.new(0, 0, 0, 56), UDim2.new(1, 0, 0, 38), function(v) setInfiniteSoru(v) end)
+
+makeToggle(PlayerPage, "Walk on Water", UDim2.new(0, 0, 0, 104), UDim2.new(1, 0, 0, 38), function(v)
+	S.WalkWater = v; if not v then clearWaterPart() end
+	UI.ShowNotification(v and "Walk on Water ON" or "Walk on Water OFF", v and "success" or "info")
+end)
+
+-- MACRO ⚔️ (5 Slots + Floating Mini Toggle)
+do
+	local macroStatus = makeLabel(MacroPage, "Slot 1 ready · Format: Melee:Z@0.35 > Fruit:X@0.35", UDim2.new(0, 0, 0, 8), UDim2.new(1, 0, 0, 34))
+	macroStatus.TextColor3 = Color3.fromRGB(0, 255, 255)
+
+	local comboBox = Instance.new("TextBox")
+	comboBox.Size = UDim2.new(1, 0, 0, 44); comboBox.Position = UDim2.new(0, 0, 0, 48)
+	comboBox.BackgroundColor3 = Color3.fromRGB(0, 0, 0); comboBox.BackgroundTransparency = 0.5
+	comboBox.Font = Enum.Font.Jura; comboBox.TextSize = 13; comboBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+	comboBox.Text = MacroModule:GetCombo(1); comboBox.PlaceholderText = "Ex: Melee:Z@0.35 > Sword:X@0.35"
+	comboBox.ClearTextOnFocus = false; comboBox.ZIndex = 2; comboBox.Parent = MacroPage
+	ApplyStyle(comboBox, 8, 0.8)
+
+	local slotBtns = {}
+	local function paintSlots()
+		local cur = MacroModule:GetSlot()
+		for i = 1, 5 do
+			local b = slotBtns[i]
+			local active = (i == cur)
+			b.BackgroundColor3 = active and Color3.fromRGB(0, 65, 105) or Color3.fromRGB(0, 0, 0)
+			b.TextColor3 = active and Color3.fromRGB(0, 255, 0) or Color3.fromRGB(255, 255, 255)
+		end
+	end
+
+	for i = 1, 5 do
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(0.184, 0, 0, 34); b.Position = UDim2.new((i - 1) * 0.204, 0, 0, 100)
+		b.Font = Enum.Font.Jura; b.TextSize = 13; b.Text = "S" .. i; b.ZIndex = 2; b.Parent = MacroPage
+		ApplyStyle(b, 8, 0.8)
+		slotBtns[i] = b
+		b.MouseButton1Click:Connect(function()
+			comboBox.Text = MacroModule:SetSlot(i)
+			paintSlots()
+			macroStatus.Text = "Slot " .. i .. " loaded"
+		end)
+	end
+	paintSlots()
+
+	local loopMacro = false
+	makeToggle(MacroPage, "Loop Macro", UDim2.new(0, 0, 0, 144), UDim2.new(0.48, 0, 0, 36), function(v)
+		loopMacro = v
+		MacroModule:SetLoopEnabled(v)
+	end)
+
+	local saveBtn = Instance.new("TextButton")
+	saveBtn.Size = UDim2.new(0.48, 0, 0, 36); saveBtn.Position = UDim2.new(0.52, 0, 0, 144)
+	saveBtn.BackgroundColor3 = Color3.fromRGB(0, 45, 80); saveBtn.Font = Enum.Font.Jura; saveBtn.TextSize = 13
+	saveBtn.TextColor3 = Color3.fromRGB(255, 255, 255); saveBtn.Text = "Save Slot"; saveBtn.ZIndex = 2; saveBtn.Parent = MacroPage
+	ApplyStyle(saveBtn, 8, 0.8)
+	saveBtn.MouseButton1Click:Connect(function()
+		local s = MacroModule:GetSlot()
+		MacroModule:SaveSlot(s, comboBox.Text)
+		macroStatus.Text = "Saved to Slot " .. s
+		UI.ShowNotification("Macro Slot " .. s .. " saved", "success")
+	end)
+
+	local runBtn = Instance.new("TextButton")
+	runBtn.Size = UDim2.new(0.48, 0, 0, 38); runBtn.Position = UDim2.new(0, 0, 0, 188)
+	runBtn.BackgroundColor3 = Color3.fromRGB(0, 85, 130); runBtn.Font = Enum.Font.Jura; runBtn.TextSize = 14
+	runBtn.TextColor3 = Color3.fromRGB(255, 255, 255); runBtn.Text = "Run Macro"; runBtn.ZIndex = 2; runBtn.Parent = MacroPage
+	ApplyStyle(runBtn, 8, 0.8)
+	runBtn.MouseButton1Click:Connect(function()
+		local s = MacroModule:GetSlot()
+		MacroModule:SaveSlot(s, comboBox.Text)
+		local ok = MacroModule:Run(comboBox.Text, loopMacro)
+		macroStatus.Text = ok and ("Running Slot " .. s) or "Empty combo"
+		UI.ShowNotification(ok and ("Macro Slot " .. s .. " ON") or "Empty combo", ok and "success" or "error")
+	end)
+
+	local stopBtn = Instance.new("TextButton")
+	stopBtn.Size = UDim2.new(0.48, 0, 0, 38); stopBtn.Position = UDim2.new(0.52, 0, 0, 188)
+	stopBtn.BackgroundColor3 = Color3.fromRGB(110, 25, 35); stopBtn.Font = Enum.Font.Jura; stopBtn.TextSize = 14
+	stopBtn.TextColor3 = Color3.fromRGB(255, 255, 255); stopBtn.Text = "Stop Macro"; stopBtn.ZIndex = 2; stopBtn.Parent = MacroPage
+	ApplyStyle(stopBtn, 8, 0.8)
+	stopBtn.MouseButton1Click:Connect(function()
+		MacroModule:Stop()
+		macroStatus.Text = "Macro stopped"
+		UI.ShowNotification("Macro OFF", "info")
+	end)
+
+	local miniMacroBtn
+	miniMacroBtn = makeToggle(MacroPage, "Mini Macro", UDim2.new(0, 0, 0, 234), UDim2.new(1, 0, 0, 36), function(v)
+		MacroModule:SetMiniToggle(v, function()
+			if miniMacroBtn then
+				miniMacroBtn.Text = "Mini Macro: OFF"
+				miniMacroBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+				miniMacroBtn.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+			end
+		end)
+		UI.ShowNotification(v and "Mini Macro ON" or "Mini Macro OFF", "info")
+	end)
+
+	MacroModule:SetOnStateChanged(function(isRun, slotIdx)
+		macroStatus.Text = isRun and ("Running Slot " .. slotIdx) or ("Slot " .. slotIdx .. " ready")
+	end)
+end
+
+-- BLACKLIST 🚫 (Skills: Melee Z/X/C, Fruit Z/X/C/V/F, Sword Z/X, Gun Z/X)
+do
+	local SkillBlacklist = _G.ShadowHub_SkillBlacklist
+	if not SkillBlacklist then
+		SkillBlacklist = {
+			enabled = true,
+			blocked = {
+				["MELEE:Z"] = false, ["MELEE:X"] = false, ["MELEE:C"] = false,
+				["FRUIT:Z"] = false, ["FRUIT:X"] = false, ["FRUIT:C"] = false, ["FRUIT:V"] = false, ["FRUIT:F"] = false,
+				["SWORD:Z"] = false, ["SWORD:X"] = false,
+				["GUN:Z"]   = false, ["GUN:X"]   = false,
+			},
+			listeners = {},
+		}
+		local function norm(cat, key)
+			local c = string.upper((tostring(cat or ""):gsub("^%s+", ""):gsub("%s+$", "")))
+			local k = string.upper((tostring(key or ""):gsub("^%s+", ""):gsub("%s+$", "")))
+			return (k ~= "" and (c .. ":" .. k)) or c
+		end
+		function SkillBlacklist:OnChanged(fn) table.insert(self.listeners, fn) end
+		function SkillBlacklist:Notify()
+			for _, fn in ipairs(self.listeners) do pcall(fn, self.enabled, self.blocked) end
+		end
+		function SkillBlacklist:SetEnabled(v) self.enabled = (v == true); self:Notify() end
+		function SkillBlacklist:IsEnabled() return self.enabled == true end
+		function SkillBlacklist:SetBlocked(cat, key, v)
+			local id = norm(cat, key)
+			if self.blocked[id] ~= nil then
+				self.blocked[id] = (v == true)
+				self:Notify()
+			end
+		end
+		function SkillBlacklist:IsBlocked(cat, key)
+			if not self.enabled then return false end
+			return self.blocked[norm(cat, key)] == true
+		end
+		function SkillBlacklist:Clear()
+			for k in pairs(self.blocked) do self.blocked[k] = false end
+			self:Notify()
+		end
+		function SkillBlacklist:CountBlocked()
+			local n = 0
+			for _, v in pairs(self.blocked) do if v then n = n + 1 end end
+			return n
+		end
+		_G.ShadowHub_SkillBlacklist = SkillBlacklist
+	end
+
+	local sections = {
+		{ title = "Melee", items = {
+			{ id = "MELEE:Z", cat = "Melee", key = "Z", label = "Melee Z" },
+			{ id = "MELEE:X", cat = "Melee", key = "X", label = "Melee X" },
+			{ id = "MELEE:C", cat = "Melee", key = "C", label = "Melee C" },
+		}},
+		{ title = "Fruit", items = {
+			{ id = "FRUIT:Z", cat = "Fruit", key = "Z", label = "Fruit Z" },
+			{ id = "FRUIT:X", cat = "Fruit", key = "X", label = "Fruit X" },
+			{ id = "FRUIT:C", cat = "Fruit", key = "C", label = "Fruit C" },
+			{ id = "FRUIT:V", cat = "Fruit", key = "V", label = "Fruit V" },
+			{ id = "FRUIT:F", cat = "Fruit", key = "F", label = "Fruit F" },
+		}},
+		{ title = "Sword", items = {
+			{ id = "SWORD:Z", cat = "Sword", key = "Z", label = "Sword Z" },
+			{ id = "SWORD:X", cat = "Sword", key = "X", label = "Sword X" },
+		}},
+		{ title = "Gun", items = {
+			{ id = "GUN:Z", cat = "Gun", key = "Z", label = "Gun Z" },
+			{ id = "GUN:X", cat = "Gun", key = "X", label = "Gun X" },
+		}},
+	}
+
+	local blStatus = makeLabel(BlacklistPage, "Blacklist Skills · 0 blocked", UDim2.new(0, 0, 0, 8), UDim2.new(1, 0, 0, 34))
+	blStatus.TextColor3 = Color3.fromRGB(255, 190, 70)
+
+	makeToggle(BlacklistPage, "Blacklist Skills", UDim2.new(0, 0, 0, 48), UDim2.new(0.48, 0, 0, 36), function(v)
+		SkillBlacklist:SetEnabled(v)
+		UI.ShowNotification(v and "Blacklist Skills ON" or "Blacklist Skills OFF", "info")
+	end, SkillBlacklist:IsEnabled())
+
+	local clearBtn = Instance.new("TextButton")
+	clearBtn.Size = UDim2.new(0.48, 0, 0, 36); clearBtn.Position = UDim2.new(0.52, 0, 0, 48)
+	clearBtn.BackgroundColor3 = Color3.fromRGB(110, 25, 35); clearBtn.Font = Enum.Font.Jura; clearBtn.TextSize = 13
+	clearBtn.TextColor3 = Color3.fromRGB(255, 255, 255); clearBtn.Text = "Clear All"; clearBtn.ZIndex = 2; clearBtn.Parent = BlacklistPage
+	ApplyStyle(clearBtn, 8, 0.8)
+
+	local y = 94
+	local setters = {}
+	for _, sec in ipairs(sections) do
+		local secLbl = makeLabel(BlacklistPage, sec.title, UDim2.new(0, 0, 0, y), UDim2.new(1, 0, 0, 26))
+		secLbl.TextColor3 = Color3.fromRGB(0, 255, 255)
+		y = y + 32
+
+		local col = 0
+		local rowY = y
+		for _, item in ipairs(sec.items) do
+			local btn, setVis = makeToggle(
+				BlacklistPage,
+				item.label,
+				UDim2.new(col * 0.34, 0, 0, rowY),
+				UDim2.new(0.32, 0, 0, 34),
+				function(v)
+					SkillBlacklist:SetBlocked(item.cat, item.key, v)
+				end,
+				SkillBlacklist:IsBlocked(item.cat, item.key)
+			)
+			btn.TextSize = 12
+			setters[item.id] = setVis
+
+			col = col + 1
+			if col >= 3 then
+				col = 0
+				rowY = rowY + 40
+			end
+		end
+		y = (col > 0 and (rowY + 40) or rowY) + 8
+	end
+
+	local function refreshStatus()
+		local stateTxt = SkillBlacklist:IsEnabled() and "Active" or "Paused"
+		blStatus.Text = string.format("Blacklist Skills %s · %d blocked", stateTxt, SkillBlacklist:CountBlocked())
+	end
+
+	clearBtn.MouseButton1Click:Connect(function()
+		SkillBlacklist:Clear()
+		UI.ShowNotification("Skill blacklist cleared", "info")
+	end)
+
+	SkillBlacklist:OnChanged(function(_, map)
+		for id, fn in pairs(setters) do
+			pcall(fn, map[id] == true)
+		end
+		refreshStatus()
+	end)
+
+	refreshStatus()
+end
+
+-- OTHER 📦
+makeToggle(OtherPage, "Fast Attack", UDim2.new(0, 0, 0, 8), UDim2.new(0.48, 0, 0, 38), function(v)
+	FastAttackModule:SetEnabled(v); UI.ShowNotification(v and "Fast Attack ON" or "Fast Attack OFF", v and "success" or "info")
+end)
+makeToggle(OtherPage, "ESP Fruits", UDim2.new(0.52, 0, 0, 8), UDim2.new(0.48, 0, 0, 38), function(v)
+	FruitModule:SetESPEnabled(v); UI.ShowNotification(v and "ESP Fruits ON" or "ESP Fruits OFF", v and "success" or "info")
+end)
+makeToggle(OtherPage, "Auto Find Fruits", UDim2.new(0, 0, 0, 56), UDim2.new(0.48, 0, 0, 38), function(v)
+	FruitModule:SetAutoFindEnabled(v); UI.ShowNotification(v and "Auto Find Fruits ON" or "Auto Find Fruits OFF", v and "success" or "info")
+end)
+makeToggle(OtherPage, "Potato Mode (FPS)", UDim2.new(0.52, 0, 0, 56), UDim2.new(0.48, 0, 0, 38), function(v)
+	PotatoMode:SetEnabled(v); UI.ShowNotification(v and "Potato Mode ON" or "Potato Mode OFF", v and "success" or "info")
+end)
+makeToggle(OtherPage, "Cull Distant Islands", UDim2.new(0, 0, 0, 104), UDim2.new(0.48, 0, 0, 38), function(v)
+	PotatoMode:SetDistanceCulling(v); UI.ShowNotification(v and "Cull Islands ON (1800)" or "Cull Islands OFF", "info")
+end)
+makeToggle(OtherPage, "Short Range (900)", UDim2.new(0.52, 0, 0, 104), UDim2.new(0.48, 0, 0, 38), function(v)
+	PotatoMode:SetCullDistance(v and 900 or 1800); UI.ShowNotification(v and "Range 900 studs" or "Range 1800 studs", "info")
+end)
+
+-- Drag
+local function EnableDrag(frame, onClick)
+	local dragging, moved, dragStart, startPos = false, false, nil, nil
+	trackConn(frame.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true; moved = false; dragStart = input.Position; startPos = frame.Position
+		end
+	end))
+	trackConn(UIS.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local delta = input.Position - dragStart
+			if delta.Magnitude > 6 then moved = true end
+			frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+		end
+	end))
+	trackConn(UIS.InputEnded:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+			dragging = false; if not moved and onClick then onClick() end
+		end
+	end))
+end
+
+EnableDrag(MainFrame)
+EnableDrag(MiniIcon, function() MiniIcon.Visible = false; MainFrame.Visible = true end)
+
+-- Full cleanup
+do
+	local env = getEnv()
+	env.ShadowHub_Cleanup = function()
+		MacroModule:Stop()
+		MacroModule:SetMiniToggle(false)
+		SilentAimModule:SetMiniPlayerToggle(false)
+		SilentAimModule:SetMiniNPCToggle(false)
+		soruAimOn = false; camLockOn = false; potatoOn = false; S.WalkWater = false; S.InfiniteSoru = false
+		clearWaterPart()
+		ESPModule:Disable()
+		pcall(function() RunService:UnbindFromRenderStep("ShadowHub_CamLock") end)
+		pcall(function() RunService:UnbindFromRenderStep(zRenderName) end)
+		if descConn then pcall(function() descConn:Disconnect() end) end
+		if zDmgConn then pcall(function() zDmgConn:Disconnect() end) end
+		if zToolConn then pcall(function() zToolConn:Disconnect() end) end
+		clearCharConns()
+		for _, c in ipairs(activeConns) do pcall(function() c:Disconnect() end) end
+		table.clear(activeConns)
+		if PlayerGui:FindFirstChild(GUI_NAME) then PlayerGui[GUI_NAME]:Destroy() end
+		local soruGui = PlayerGui:FindFirstChild("ShadowHub_SoruNearest")
+		if soruGui then soruGui:Destroy() end
+		if targetGui then pcall(function() targetGui:Destroy() end) end
+	end
+end
+
+switchTab("Info")
+return UI
